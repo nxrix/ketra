@@ -163,11 +163,23 @@ export function twoLocal(numQubits, rotationBlocks = ["ry"], entanglementBlocks 
   return qc;
 }
 
-// GraphState: prepare |+> on all qubits, then entangle via graph edges
+// GraphState: prepare |+> on all qubits, then entangle via graph edges.
+// Accepts (numQubits, edges) or just an edge list (numQubits inferred from
+// the largest node index, like calling graph_state(edges)).
 export function graphState(numQubits, edges) {
+  if (Array.isArray(numQubits)) {
+    edges = numQubits;
+    numQubits = null;
+  }
+  if (numQubits == null) {
+    numQubits = 0;
+    for (const [i, j] of edges || []) {
+      numQubits = Math.max(numQubits, i + 1, j + 1);
+    }
+  }
   const qc = new QuantumCircuit(numQubits);
   for (let q = 0; q < numQubits; q++) qc.h(q);
-  for (const [i, j] of edges) qc.cz(i, j);
+  for (const [i, j] of edges || []) qc.cz(i, j);
   return qc;
 }
 

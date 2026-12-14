@@ -175,6 +175,7 @@ export {
 } from "./visualization/ascii_viz.js";
 
 // Convenience: top-level execute (qiskit.execute equivalent)
+import { simulate as _simulate } from "./simulator/statevector_simulator.js";
 export function execute(circuit, options = {}) {
   const shots = options.shots || 1024;
   return _simulate(circuit, shots, options);

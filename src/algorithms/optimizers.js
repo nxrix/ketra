@@ -10,12 +10,22 @@ export class OptimizerResult {
   }
 }
 
+// Shared helper: read an optimizer option under both camelCase and
+// snake_case spellings (qiskit uses snake_case; this library historically
+// used camelCase in some classes and snake_case in others).
+function _opt(options, camel, snake, fallback) {
+  const v = options[camel] !== undefined ? options[camel]
+    : options[snake] !== undefined ? options[snake]
+    : fallback;
+  return v;
+}
+
 // Gradient Descent
 export class GradientDescent {
   constructor(options = {}) {
-    this.learningRate = options.learningRate || 0.01;
-    this.tolerance = options.tolerance || 1e-6;
-    this.maxIter = options.maxiter || 100;
+    this.learningRate = _opt(options, "learningRate", "learning_rate", 0.01);
+    this.tolerance = _opt(options, "tolerance", "tol", 1e-6);
+    this.maxIter = _opt(options, "maxIter", "maxiter", 100);
   }
 
   minimize(objectiveFn, x0, gradientFn = null) {
@@ -66,13 +76,13 @@ export class GradientDescent {
 // SPSA (Simultaneous Perturbation Stochastic Approximation)
 export class SPSA {
   constructor(options = {}) {
-    this.maxiter = options.maxiter || 100;
-    this.learningRate = options.learningRate || null; // a in SPSA
-    this.perturbation = options.perturbation || null;  // c in SPSA
-    this.tolerance = options.tolerance || 1e-6;
+    this.maxiter = _opt(options, "maxIter", "maxiter", 100);
+    this.learningRate = _opt(options, "learningRate", "learning_rate", null); // a in SPSA
+    this.perturbation = _opt(options, "perturbation", "perturbation", null);  // c in SPSA
+    this.tolerance = _opt(options, "tolerance", "tol", 1e-6);
     this.seed = options.seed != null ? options.seed : null;
-    this.trustRegion = options.trustRegion || false;
-    this.maxEvalsGrouped = options.maxEvalsGrouped || 1;
+    this.trustRegion = _opt(options, "trustRegion", "trust_region", false);
+    this.maxEvalsGrouped = _opt(options, "maxEvalsGrouped", "max_evals_grouped", 1);
   }
 
   _makeRng() {
@@ -155,10 +165,10 @@ export class SPSA {
 // right and is what most VQE/QAOA users want.
 export class COBYLA {
   constructor(options = {}) {
-    this.maxiter = options.maxiter || 100;
-    this.tolerance = options.tol || 1e-4;
-    this.rhobeg = options.rhobeg || 1.0;
-    this.rhoend = options.rhoend || this.tolerance;
+    this.maxiter = _opt(options, "maxIter", "maxiter", 100);
+    this.tolerance = _opt(options, "tolerance", "tol", 1e-4);
+    this.rhobeg = _opt(options, "rhobeg", "rhobeg", 1.0);
+    this.rhoend = _opt(options, "rhoend", "rhoend", this.tolerance);
     this.constraints = options.constraints || null; // array of fns x -> number
   }
 

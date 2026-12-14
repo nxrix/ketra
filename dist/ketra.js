@@ -452,9 +452,17 @@ var ComplexMatrix2 = class _ComplexMatrix {
     }
     return out;
   }
-  // Eigenvalue decomposition for Hermitian matrices via Jacobi rotations.
-  // Returns { eigenvalues: number[], eigenvectors: ComplexMatrix } where
-  // eigenvectors columns are the eigenvectors.
+  // Eigenvalue decomposition for Hermitian matrices via cyclic Jacobi
+  // rotations. Returns { eigenvalues: number[], eigenvectors: ComplexMatrix }
+  // where the columns of eigenvectors are the eigenvectors, sorted by
+  // ascending eigenvalue (matching numpy.linalg.eigh).
+  //
+  // Each (p, q) rotation is a two-step unitary G = T * R:
+  //   1. T = diag(1, e^{-i*alpha}) at (p, q) folds the phase of A[p][q]
+  //      (alpha = arg(A[p][q])) so the element becomes real, and
+  //   2. R = [[c, s], [-s, c]] is the real Jacobi rotation that zeroes it,
+  //      with tan(2*theta) = 2*d / (A[q][q] - A[p][p]) and the smaller root
+  //      t = tan(theta) chosen for numerical stability.
   eigh() {
     if (!this.isHermitian(1e-9)) {
       throw new Error("eigh only supports Hermitian matrices");
@@ -462,52 +470,66 @@ var ComplexMatrix2 = class _ComplexMatrix {
     const n = this.rows;
     const A = this._clone();
     const V = _ComplexMatrix.identity(n);
-    const maxSweeps = 100;
+    const maxSweeps = 60;
     for (let sweep = 0; sweep < maxSweeps; sweep++) {
       let off = 0;
       for (let p = 0; p < n; p++) {
         for (let q = p + 1; q < n; q++) {
-          const apq = A.get(p, q);
-          off += apq.abs2();
+          const mag = A.get(p, q).abs();
+          if (mag > off) off = mag;
         }
       }
-      if (off < 1e-20) break;
+      if (off < 1e-13) break;
       for (let p = 0; p < n; p++) {
         for (let q = p + 1; q < n; q++) {
           const apq = A.get(p, q);
-          if (apq.abs() < 1e-15) continue;
+          const d = apq.abs();
+          if (d < 1e-15) continue;
           const app = A.get(p, p).re;
           const aqq = A.get(q, q).re;
-          const phi = Math.atan2(apq.im, apq.re);
-          const offdiag = Math.hypot(apq.re, apq.im);
-          const theta = Math.atan2(2 * offdiag, aqq - app) / 2;
-          const c = Math.cos(theta);
-          const s = Math.sin(theta);
-          const phase = new Complex(Math.cos(phi / 2), Math.sin(phi / 2));
+          const alpha = Math.atan2(apq.im, apq.re);
+          const cosA = Math.cos(alpha);
+          const sinA = Math.sin(alpha);
+          const tau = (aqq - app) / (2 * d);
+          const t = (tau >= 0 ? 1 : -1) / (Math.abs(tau) + Math.sqrt(1 + tau * tau));
+          const c = 1 / Math.sqrt(1 + t * t);
+          const s = t * c;
+          const eIA = new Complex(cosA, -sinA);
+          const eIAc = eIA.conjugate();
           for (let i = 0; i < n; i++) {
             const aip = A.get(i, p);
             const aiq = A.get(i, q);
-            A.set(i, p, aip.scale(c).add(aiq.mul(phase.conjugate()).scale(s)));
-            A.set(i, q, aiq.scale(c).sub(aip.mul(phase).scale(s)));
+            A.set(i, p, aip.scale(c).sub(aiq.mul(eIA).scale(s)));
+            A.set(i, q, aiq.mul(eIA).scale(c).add(aip.scale(s)));
           }
           for (let j = 0; j < n; j++) {
             const apj = A.get(p, j);
             const aqj = A.get(q, j);
-            A.set(p, j, apj.scale(c).add(aqj.mul(phase).scale(s)));
-            A.set(q, j, aqj.scale(c).sub(apj.mul(phase.conjugate()).scale(s)));
+            A.set(p, j, apj.scale(c).sub(aqj.mul(eIAc).scale(s)));
+            A.set(q, j, aqj.mul(eIAc).scale(c).add(apj.scale(s)));
           }
+          A.set(p, q, Complex.ZERO);
+          A.set(q, p, Complex.ZERO);
           for (let i = 0; i < n; i++) {
             const vip = V.get(i, p);
             const viq = V.get(i, q);
-            V.set(i, p, vip.scale(c).add(viq.mul(phase).scale(s)));
-            V.set(i, q, viq.scale(c).sub(vip.mul(phase.conjugate()).scale(s)));
+            V.set(i, p, vip.scale(c).sub(viq.mul(eIA).scale(s)));
+            V.set(i, q, viq.mul(eIA).scale(c).add(vip.scale(s)));
           }
         }
       }
     }
     const eigenvalues = new Array(n);
     for (let i = 0; i < n; i++) eigenvalues[i] = A.get(i, i).re;
-    return { eigenvalues, eigenvectors: V };
+    const order = eigenvalues.map((v, i) => i).sort((a, b) => eigenvalues[a] - eigenvalues[b]);
+    const sortedValues = order.map((i) => eigenvalues[i]);
+    const sortedVectors = _ComplexMatrix.zeros(n, n);
+    for (let j = 0; j < n; j++) {
+      for (let i = 0; i < n; i++) {
+        sortedVectors.set(i, j, V.get(i, order[j]));
+      }
+    }
+    return { eigenvalues: sortedValues, eigenvectors: sortedVectors };
   }
   // Singular value decomposition for any matrix. Returns { U, S, Vh } where
   // A = U * diag(S) * Vh. Uses eigendecomposition of A^dagger A.
@@ -791,10 +813,25 @@ var Parameter = class _Parameter {
   }
   bind(values) {
     if (typeof values === "number") return values;
-    if (!(this.name in values)) {
-      throw new Error(`Missing value for parameter ${this.name}`);
+    if (values instanceof _Parameter) {
+      return this.equals(values) ? values : this._missing();
     }
-    return Number(values[this.name]);
+    let v;
+    if (values instanceof Map) {
+      v = values.get(this) !== void 0 ? values.get(this) : values.get(this.name);
+    } else if (!(this.name in values)) {
+      if (typeof values === "object" && values[this] !== void 0) {
+        v = values[this];
+      } else {
+        return this._missing();
+      }
+    } else {
+      v = values[this.name];
+    }
+    return Number(v);
+  }
+  _missing() {
+    throw new Error(`Missing value for parameter ${this.name}`);
   }
   get parameters() {
     return /* @__PURE__ */ new Set([this]);
@@ -1784,20 +1821,43 @@ var QuantumCircuit = class _QuantumCircuit {
     this.data.push(new CircuitInstruction(instr, [], []));
     return instr;
   }
-  // Parameter binding
+  // Parameter binding.
+  // values may be:
+  //   - an object keyed by parameter name (existing behavior) or by
+  //     Parameter objects (qiskit assign_parameters convention),
+  //   - a plain array of numbers, assigned to the circuit's parameters in
+  //     sorted-by-name order (qiskit positional convention),
+  //   - a Map with Parameter or string keys.
   bindParameters(values) {
+    let dict = values;
+    if (Array.isArray(values)) {
+      const params = Array.from(this.parameters).sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+      if (values.length !== params.length) {
+        throw new Error(
+          `bindParameters: got ${values.length} values for ${params.length} parameters`
+        );
+      }
+      dict = {};
+      params.forEach((p, i) => {
+        dict[p.name] = values[i];
+      });
+    }
     const c = this.copy();
     c.data = c.data.map((ci) => {
       const newOp = ci.operation.copy();
       if (newOp.params && newOp.params.length) {
         newOp.params = newOp.params.map((p) => {
-          if (p && typeof p.bind === "function") return p.bind(values);
+          if (p && typeof p.bind === "function") return p.bind(dict);
           return p;
         });
       }
       return new CircuitInstruction(newOp, ci.qubits.slice(), ci.clbits.slice());
     });
     return c;
+  }
+  // qiskit alias for bindParameters
+  assignParameters(values) {
+    return this.bindParameters(values);
   }
   get parameters() {
     const set = /* @__PURE__ */ new Set();
@@ -2332,8 +2392,8 @@ function makeRYGate(theta) {
     const ct = Math.cos(t / 2);
     const st = Math.sin(t / 2);
     return ComplexMatrix2.fromRows([
-      [r2(ct), r2(st)],
-      [r2(-st), r2(ct)]
+      [r2(ct), r2(-st)],
+      [r2(st), r2(ct)]
     ]);
   };
   return g;
@@ -2763,364 +2823,6 @@ ${this._data.toString()}`;
   }
 };
 _registerOperatorClass(Operator);
-
-// src/quantum_info/statevector.js
-var _DensityMatrixClass = null;
-function _registerDensityMatrixClass(cls) {
-  _DensityMatrixClass = cls;
-}
-var ZERO = new ComplexVector([new Complex(1, 0), new Complex(0, 0)]);
-var ONE = new ComplexVector([new Complex(0, 0), new Complex(1, 0)]);
-var LABEL_VECTORS = {
-  "0": ZERO,
-  "1": ONE,
-  "+": new ComplexVector([new Complex(1 / Math.SQRT2, 0), new Complex(1 / Math.SQRT2, 0)]),
-  "-": new ComplexVector([new Complex(1 / Math.SQRT2, 0), new Complex(-1 / Math.SQRT2, 0)]),
-  "r": new ComplexVector([new Complex(1 / Math.SQRT2, 0), new Complex(0, 1 / Math.SQRT2)]),
-  "l": new ComplexVector([new Complex(1 / Math.SQRT2, 0), new Complex(0, -1 / Math.SQRT2)])
-};
-var Statevector = class _Statevector {
-  constructor(data, numQubits = null) {
-    if (data instanceof ComplexVector) {
-      this._data = data;
-    } else if (Array.isArray(data)) {
-      this._data = new ComplexVector(data);
-    } else {
-      throw new TypeError("Statevector requires a ComplexVector or array");
-    }
-    const dim = this._data.size;
-    const nq = Math.log2(dim);
-    if (!Number.isInteger(nq)) {
-      throw new Error(`Statevector dimension must be 2^n, got ${dim}`);
-    }
-    this._numQubits = numQubits !== null ? numQubits : nq;
-  }
-  static fromLabel(label) {
-    const parts = [];
-    for (let i = 0; i < label.length; i++) {
-      const ch = label[i].toLowerCase();
-      if (!LABEL_VECTORS[ch]) throw new Error(`Unknown state label: ${ch}`);
-      parts.push(LABEL_VECTORS[ch]);
-    }
-    if (parts.length === 0) return new _Statevector(new ComplexVector([Complex.ONE]), 0);
-    return new _Statevector(kronVectors(parts), parts.length);
-  }
-  static zero(numQubits) {
-    const data = ComplexVector.zeros(1 << numQubits);
-    data.data[0] = Complex.ONE;
-    return new _Statevector(data, numQubits);
-  }
-  static one(numQubits) {
-    const data = ComplexVector.zeros(1 << numQubits);
-    data.data[(1 << numQubits) - 1] = Complex.ONE;
-    return new _Statevector(data, numQubits);
-  }
-  static fromInstruction(instruction) {
-    const nq = instruction.numQubits;
-    const sv = _Statevector.zero(nq);
-    if (typeof instruction.toMatrix === "function") {
-      const m = instruction.toMatrix();
-      return new _Statevector(m.matvec(sv._data), nq);
-    }
-    throw new Error("Instruction has no matrix");
-  }
-  static fromCircuit(circuit, initState = null) {
-    let sv = initState ? initState.copy() : _Statevector.zero(circuit.numQubits);
-    for (const ci of circuit.data) {
-      const op = ci.operation;
-      if (op.name === "barrier") continue;
-      if (op.name === "measure" || op.name === "reset") continue;
-      if (op.numQubits === 0) continue;
-      if (typeof op.toMatrix !== "function") {
-        throw new Error(`Cannot evolve Statevector under non-unitary ${op.name}`);
-      }
-      const fullOp = _embedGate(op, circuit.numQubits, ci.qubits.map((q) => circuit._qubit_index.get(q)));
-      sv = new _Statevector(fullOp.matvec(sv._data), circuit.numQubits);
-    }
-    return sv;
-  }
-  static fromInt(index, numQubits) {
-    const data = ComplexVector.zeros(1 << numQubits);
-    data.data[index] = Complex.ONE;
-    return new _Statevector(data, numQubits);
-  }
-  get data() {
-    return this._data;
-  }
-  get dim() {
-    return this._data.size;
-  }
-  get numQubits() {
-    return this._numQubits;
-  }
-  copy() {
-    return new _Statevector(new ComplexVector(this._data.data.slice()), this._numQubits);
-  }
-  conjugate() {
-    return new _Statevector(this._data.conjugate(), this._numQubits);
-  }
-  inner(other) {
-    return this._data.inner(other._data);
-  }
-  dot(other) {
-    return this._data.inner(other._data);
-  }
-  norm() {
-    return this._data.norm();
-  }
-  isUnitary() {
-    return false;
-  }
-  probabilities(qargs = null) {
-    const probs = this._data.probabilities();
-    if (qargs == null) return probs;
-    const indices = Array.isArray(qargs) ? qargs : [qargs];
-    return _marginalProbabilities(probs, this._numQubits, indices);
-  }
-  evolve(other) {
-    if (other instanceof _Statevector) {
-      return new _Statevector(this._data.tensor(other._data), this._numQubits + other._numQubits);
-    }
-    if (other instanceof ComplexMatrix2) {
-      return new _Statevector(other.matvec(this._data), this._numQubits);
-    }
-    if (other && other._data && other._data instanceof ComplexMatrix2) {
-      if (other.numQubits !== this._numQubits) {
-        throw new Error("evolve: operator qubit count mismatch");
-      }
-      return new _Statevector(other._data.matvec(this._data), this._numQubits);
-    }
-    if (other && typeof other.toMatrix === "function") {
-      if (other.numQubits !== this._numQubits) {
-        throw new Error("evolve: gate qubit count mismatch");
-      }
-      return new _Statevector(other.toMatrix().matvec(this._data), this._numQubits);
-    }
-    if (other && other.data && other.data instanceof Array) {
-      if (typeof _Statevector.fromCircuit !== "function") {
-        throw new Error("Cannot evolve by circuit without circuit module loaded");
-      }
-      return _Statevector.fromCircuit(other, this);
-    }
-    throw new TypeError("evolve: unsupported operand type");
-  }
-  tensor(other) {
-    return new _Statevector(this._data.tensor(other._data), this._numQubits + other._numQubits);
-  }
-  expand(other) {
-    return new _Statevector(other._data.tensor(this._data), this._numQubits + other._numQubits);
-  }
-  sample(counts = 1024, qargs = null, rng) {
-    const probs = this.probabilities(qargs);
-    const results = {};
-    const nq = qargs == null ? this._numQubits : Array.isArray(qargs) ? qargs.length : 1;
-    for (let i = 0; i < counts; i++) {
-      const idx = sampleDistribution(probs, rng);
-      const bits = new Array(nq).fill("0");
-      for (let q = 0; q < nq; q++) bits[q] = (idx >> q & 1).toString();
-      const key = bits.reverse().join("");
-      results[key] = (results[key] || 0) + 1;
-    }
-    return results;
-  }
-  sampleMemory(counts = 1024, qargs = null, rng) {
-    const probs = this.probabilities(qargs);
-    const nq = qargs == null ? this._numQubits : Array.isArray(qargs) ? qargs.length : 1;
-    const results = new Array(counts);
-    for (let i = 0; i < counts; i++) {
-      const idx = sampleDistribution(probs, rng);
-      const bits = new Array(nq).fill("0");
-      for (let q = 0; q < nq; q++) bits[q] = (idx >> q & 1).toString();
-      results[i] = bits.reverse().join("");
-    }
-    return results;
-  }
-  expectationValue(operator) {
-    const m = operator instanceof ComplexMatrix2 ? operator : operator._data;
-    const op = m.matvec(this._data);
-    return this._data.inner(op);
-  }
-  // Compute the density matrix rho = |psi><psi|
-  toOperator() {
-    const dim = this._data.size;
-    const m = ComplexMatrix2.zeros(dim, dim);
-    for (let i = 0; i < dim; i++) {
-      for (let j = 0; j < dim; j++) {
-        m.set(i, j, this._data.get(i).mul(this._data.get(j).conjugate()));
-      }
-    }
-    return new Operator(m);
-  }
-  equals(other, tol) {
-    if (!(other instanceof _Statevector)) return false;
-    if (other._numQubits !== this._numQubits) return false;
-    return this._data.equals(other._data, tol);
-  }
-  // Check equality up to global phase
-  equiv(other, tol = 1e-9) {
-    if (!(other instanceof _Statevector) || other._numQubits !== this._numQubits) return false;
-    let phase = null;
-    for (let i = 0; i < this._data.size; i++) {
-      const a = this._data.get(i);
-      const b = other._data.get(i);
-      if (a.abs() > tol) {
-        if (b.abs() < tol) return false;
-        const r4 = b.div(a);
-        if (phase === null) phase = r4;
-        else if (!phase.equals(r4, tol)) return false;
-      } else if (b.abs() > tol) {
-        return false;
-      }
-    }
-    return true;
-  }
-  toDict() {
-    const out = {};
-    for (let i = 0; i < this._data.size; i++) {
-      const bits = i.toString(2).padStart(this._numQubits, "0");
-      out[bits] = this._data.get(i);
-    }
-    return out;
-  }
-  // Measure a single qubit (or all qubits if no argument) and collapse
-  // the state. Returns a { bit, statevector } pair.
-  measure(qubit = null, rng) {
-    if (qubit == null) {
-      const probs2 = this.probabilities();
-      const idx = sampleDistribution(probs2, rng);
-      const bits = new Array(this._numQubits).fill("0");
-      for (let q = 0; q < this._numQubits; q++) bits[q] = (idx >> q & 1).toString();
-      const bitstring = bits.reverse().join("");
-      const collapsed = new Array(this._data.size).fill(Complex.ZERO);
-      collapsed[idx] = Complex.ONE;
-      return { bits: bitstring, statevector: new _Statevector(new ComplexVector(collapsed), this._numQubits) };
-    }
-    const probs = this.probabilities([qubit]);
-    const prob0 = probs[0];
-    const r4 = rng ? rng() : Math.random();
-    const outcome = r4 < prob0 ? 0 : 1;
-    const dim = this._data.size;
-    const newData = new Array(dim);
-    let normSq = 0;
-    for (let i = 0; i < dim; i++) {
-      if ((i >> qubit & 1) === outcome) {
-        newData[i] = this._data.get(i);
-        normSq += newData[i].re * newData[i].re + newData[i].im * newData[i].im;
-      } else {
-        newData[i] = Complex.ZERO;
-      }
-    }
-    const norm = Math.sqrt(normSq);
-    for (let i = 0; i < dim; i++) {
-      newData[i] = new Complex(newData[i].re / norm, newData[i].im / norm);
-    }
-    return { bit: outcome, statevector: new _Statevector(new ComplexVector(newData), this._numQubits) };
-  }
-  // Reset a qubit to |0>: measure it, and if outcome is |1>, apply X.
-  reset(qubit) {
-    const { bit, statevector } = this.measure(qubit);
-    if (bit === 0) return statevector;
-    const X = PAULI.X;
-    const dim = statevector._data.size;
-    const newData = new Array(dim);
-    for (let i = 0; i < dim; i++) {
-      const j = i ^ 1 << qubit;
-      newData[i] = statevector._data.get(j);
-    }
-    return new _Statevector(new ComplexVector(newData), this._numQubits);
-  }
-  // Partial trace: trace out the qubits NOT in `keep`, returning a
-  // DensityMatrix on the kept qubits.
-  partialTrace(qargsToKeep) {
-    const keep = Array.isArray(qargsToKeep) ? qargsToKeep : [qargsToKeep];
-    const rho = this.toOperator();
-    const traceOut = _complement(keep, this._numQubits);
-    const reducedOp = rho.partialTrace(traceOut);
-    if (!_DensityMatrixClass) {
-      throw new Error("DensityMatrix class not registered. Import quantum_info/density_matrix.js first.");
-    }
-    return new _DensityMatrixClass(reducedOp._data);
-  }
-  // Expand dimensions: tensor with |0...0> on `numQubits` additional qubits
-  // at the front (high-order bits).
-  expandDims(numQubits) {
-    const newDim = this._data.size << numQubits;
-    const newData = new Array(newDim).fill(Complex.ZERO);
-    for (let i = 0; i < this._data.size; i++) {
-      newData[i << numQubits] = this._data.get(i);
-    }
-    return new _Statevector(new ComplexVector(newData), this._numQubits + numQubits);
-  }
-  toString() {
-    const terms = [];
-    for (let i = 0; i < this._data.size; i++) {
-      const amp = this._data.get(i);
-      if (amp.abs() < 1e-10) continue;
-      const bits = i.toString(2).padStart(this._numQubits, "0");
-      terms.push(`${amp.toString()}|${bits}>`);
-    }
-    return terms.join(" + ");
-  }
-};
-function _embedGate(gate, numQubits, qubitIndices) {
-  if (typeof gate.toMatrix !== "function") {
-    throw new Error("Cannot embed gate without matrix");
-  }
-  const gateMatrix = gate.toMatrix();
-  if (gate.numQubits !== qubitIndices.length) {
-    throw new Error("embedGate: qubit count mismatch");
-  }
-  const dim = 1 << numQubits;
-  const out = ComplexMatrix2.zeros(dim, dim);
-  const k = qubitIndices.length;
-  for (let row = 0; row < dim; row++) {
-    for (let col = 0; col < dim; col++) {
-      let subRow = 0, subCol = 0, restMatches = true;
-      for (let qi = 0; qi < k; qi++) {
-        const rb = row >> qubitIndices[qi] & 1;
-        const cb = col >> qubitIndices[qi] & 1;
-        subRow |= rb << qi;
-        subCol |= cb << qi;
-      }
-      for (let q = 0; q < numQubits; q++) {
-        if (qubitIndices.indexOf(q) === -1) {
-          const rb = row >> q & 1;
-          const cb = col >> q & 1;
-          if (rb !== cb) {
-            restMatches = false;
-            break;
-          }
-        }
-      }
-      if (!restMatches) continue;
-      out.set(row, col, gateMatrix.get(subRow, subCol));
-    }
-  }
-  return out;
-}
-function _marginalProbabilities(probs, numQubits, indices) {
-  const sortedIndices = indices.slice().sort((a, b) => a - b);
-  const outDim = 1 << indices.length;
-  const out = new Array(outDim).fill(0);
-  for (let i = 0; i < probs.length; i++) {
-    let subIdx = 0;
-    for (let qi = 0; qi < indices.length; qi++) {
-      const bit = i >> indices[qi] & 1;
-      subIdx |= bit << qi;
-    }
-    out[subIdx] += probs[i];
-  }
-  return out;
-}
-_registerStatevectorClass(Statevector);
-function _complement(subset, n) {
-  const set = new Set(subset);
-  const out = [];
-  for (let i = 0; i < n; i++) {
-    if (!set.has(i)) out.push(i);
-  }
-  return out;
-}
 
 // src/quantum_info/pauli.js
 var PAULI_MATRICES = {
@@ -3648,6 +3350,400 @@ function _popcountParity(x) {
   return 27030 >> x & 1 ? -1 : 1;
 }
 
+// src/quantum_info/statevector.js
+var _DensityMatrixClass = null;
+function _registerDensityMatrixClass(cls) {
+  _DensityMatrixClass = cls;
+}
+var ZERO = new ComplexVector([new Complex(1, 0), new Complex(0, 0)]);
+var ONE = new ComplexVector([new Complex(0, 0), new Complex(1, 0)]);
+var LABEL_VECTORS = {
+  "0": ZERO,
+  "1": ONE,
+  "+": new ComplexVector([new Complex(1 / Math.SQRT2, 0), new Complex(1 / Math.SQRT2, 0)]),
+  "-": new ComplexVector([new Complex(1 / Math.SQRT2, 0), new Complex(-1 / Math.SQRT2, 0)]),
+  "r": new ComplexVector([new Complex(1 / Math.SQRT2, 0), new Complex(0, 1 / Math.SQRT2)]),
+  "l": new ComplexVector([new Complex(1 / Math.SQRT2, 0), new Complex(0, -1 / Math.SQRT2)])
+};
+var Statevector = class _Statevector {
+  constructor(data, numQubits = null) {
+    if (data instanceof ComplexVector) {
+      this._data = data;
+    } else if (Array.isArray(data)) {
+      this._data = new ComplexVector(data);
+    } else {
+      throw new TypeError("Statevector requires a ComplexVector or array");
+    }
+    const dim = this._data.size;
+    const nq = Math.log2(dim);
+    if (!Number.isInteger(nq)) {
+      throw new Error(`Statevector dimension must be 2^n, got ${dim}`);
+    }
+    this._numQubits = numQubits !== null ? numQubits : nq;
+  }
+  static fromLabel(label) {
+    const parts = [];
+    for (let i = 0; i < label.length; i++) {
+      const ch = label[i].toLowerCase();
+      if (!LABEL_VECTORS[ch]) throw new Error(`Unknown state label: ${ch}`);
+      parts.push(LABEL_VECTORS[ch]);
+    }
+    if (parts.length === 0) return new _Statevector(new ComplexVector([Complex.ONE]), 0);
+    return new _Statevector(kronVectors(parts), parts.length);
+  }
+  static zero(numQubits) {
+    const data = ComplexVector.zeros(1 << numQubits);
+    data.data[0] = Complex.ONE;
+    return new _Statevector(data, numQubits);
+  }
+  static one(numQubits) {
+    const data = ComplexVector.zeros(1 << numQubits);
+    data.data[(1 << numQubits) - 1] = Complex.ONE;
+    return new _Statevector(data, numQubits);
+  }
+  // qiskit's Statevector.from_instruction accepts both a QuantumCircuit and
+  // a single gate/instruction.
+  static fromInstruction(instruction) {
+    if (instruction && instruction.data && instruction.numQubits !== void 0) {
+      return _Statevector.fromCircuit(instruction);
+    }
+    const nq = instruction.numQubits;
+    const sv = _Statevector.zero(nq);
+    if (typeof instruction.toMatrix === "function") {
+      const m = instruction.toMatrix();
+      return new _Statevector(m.matvec(sv._data), nq);
+    }
+    throw new Error("Instruction has no matrix");
+  }
+  static fromCircuit(circuit, initState = null) {
+    let sv = initState ? initState.copy() : _Statevector.zero(circuit.numQubits);
+    for (const ci of circuit.data) {
+      const op = ci.operation;
+      if (op.name === "barrier") continue;
+      if (op.name === "measure" || op.name === "reset") continue;
+      if (op.numQubits === 0) continue;
+      if (typeof op.toMatrix !== "function") {
+        throw new Error(`Cannot evolve Statevector under non-unitary ${op.name}`);
+      }
+      const fullOp = _embedGate(op, circuit.numQubits, ci.qubits.map((q) => circuit._qubit_index.get(q)));
+      sv = new _Statevector(fullOp.matvec(sv._data), circuit.numQubits);
+    }
+    return sv;
+  }
+  static fromInt(index, numQubits) {
+    const data = ComplexVector.zeros(1 << numQubits);
+    data.data[index] = Complex.ONE;
+    return new _Statevector(data, numQubits);
+  }
+  get data() {
+    return this._data;
+  }
+  get dim() {
+    return this._data.size;
+  }
+  get numQubits() {
+    return this._numQubits;
+  }
+  copy() {
+    return new _Statevector(new ComplexVector(this._data.data.slice()), this._numQubits);
+  }
+  conjugate() {
+    return new _Statevector(this._data.conjugate(), this._numQubits);
+  }
+  inner(other) {
+    return this._data.inner(other._data);
+  }
+  dot(other) {
+    return this._data.inner(other._data);
+  }
+  norm() {
+    return this._data.norm();
+  }
+  isUnitary() {
+    return false;
+  }
+  probabilities(qargs = null) {
+    const probs = this._data.probabilities();
+    if (qargs == null) return probs;
+    const indices = Array.isArray(qargs) ? qargs : [qargs];
+    return _marginalProbabilities(probs, this._numQubits, indices);
+  }
+  evolve(other) {
+    if (other instanceof _Statevector) {
+      return new _Statevector(this._data.tensor(other._data), this._numQubits + other._numQubits);
+    }
+    if (other instanceof ComplexMatrix2) {
+      return new _Statevector(other.matvec(this._data), this._numQubits);
+    }
+    if (other && other._data && other._data instanceof ComplexMatrix2) {
+      if (other.numQubits !== this._numQubits) {
+        throw new Error("evolve: operator qubit count mismatch");
+      }
+      return new _Statevector(other._data.matvec(this._data), this._numQubits);
+    }
+    if (other && typeof other.toMatrix === "function") {
+      if (other.numQubits !== this._numQubits) {
+        throw new Error("evolve: gate qubit count mismatch");
+      }
+      return new _Statevector(other.toMatrix().matvec(this._data), this._numQubits);
+    }
+    if (other && other.data && other.data instanceof Array) {
+      if (typeof _Statevector.fromCircuit !== "function") {
+        throw new Error("Cannot evolve by circuit without circuit module loaded");
+      }
+      return _Statevector.fromCircuit(other, this);
+    }
+    throw new TypeError("evolve: unsupported operand type");
+  }
+  tensor(other) {
+    return new _Statevector(this._data.tensor(other._data), this._numQubits + other._numQubits);
+  }
+  expand(other) {
+    return new _Statevector(other._data.tensor(this._data), this._numQubits + other._numQubits);
+  }
+  sample(counts = 1024, qargs = null, rng) {
+    const probs = this.probabilities(qargs);
+    const results = {};
+    const nq = qargs == null ? this._numQubits : Array.isArray(qargs) ? qargs.length : 1;
+    for (let i = 0; i < counts; i++) {
+      const idx = sampleDistribution(probs, rng);
+      const bits = new Array(nq).fill("0");
+      for (let q = 0; q < nq; q++) bits[q] = (idx >> q & 1).toString();
+      const key = bits.reverse().join("");
+      results[key] = (results[key] || 0) + 1;
+    }
+    return results;
+  }
+  sampleMemory(counts = 1024, qargs = null, rng) {
+    const probs = this.probabilities(qargs);
+    const nq = qargs == null ? this._numQubits : Array.isArray(qargs) ? qargs.length : 1;
+    const results = new Array(counts);
+    for (let i = 0; i < counts; i++) {
+      const idx = sampleDistribution(probs, rng);
+      const bits = new Array(nq).fill("0");
+      for (let q = 0; q < nq; q++) bits[q] = (idx >> q & 1).toString();
+      results[i] = bits.reverse().join("");
+    }
+    return results;
+  }
+  // qiskit accepts Operator, SparsePauliOp, or Pauli here (and an optional
+  // qargs marginal).
+  expectationValue(operator, qargs = null) {
+    let m = null;
+    if (operator && operator.paulis !== void 0 && typeof operator.expectationValue === "function" && operator.numQubits === this._numQubits) {
+      return operator.expectationValue(this);
+    }
+    if (operator && operator.paulis !== void 0) {
+      m = operator.toMatrix();
+    } else if (operator && typeof operator.label === "string" && Array.isArray(operator.x) && Array.isArray(operator.z)) {
+      m = SparsePauliOp.fromList([[operator.label, 1]]).toMatrix();
+    } else if (operator instanceof ComplexMatrix2) {
+      m = operator;
+    } else if (operator && operator._data instanceof ComplexMatrix2) {
+      m = operator._data;
+    } else {
+      throw new TypeError("expectationValue: operator must be an Operator, SparsePauliOp, Pauli, or ComplexMatrix");
+    }
+    if (qargs == null && m.rows === 1 << this._numQubits) {
+      const op2 = m.matvec(this._data);
+      return this._data.inner(op2);
+    }
+    let qubitIndices;
+    if (qargs == null) {
+      qubitIndices = Array.from({ length: this._numQubits }, (_, i) => i);
+    } else {
+      qubitIndices = Array.isArray(qargs) ? qargs : [qargs];
+    }
+    const fullOp = _embedGate(
+      { numQubits: Math.log2(m.rows), toMatrix: () => m },
+      this._numQubits,
+      qubitIndices
+    );
+    const op = fullOp.matvec(this._data);
+    return this._data.inner(op);
+  }
+  // Compute the density matrix rho = |psi><psi|
+  toOperator() {
+    const dim = this._data.size;
+    const m = ComplexMatrix2.zeros(dim, dim);
+    for (let i = 0; i < dim; i++) {
+      for (let j = 0; j < dim; j++) {
+        m.set(i, j, this._data.get(i).mul(this._data.get(j).conjugate()));
+      }
+    }
+    return new Operator(m);
+  }
+  equals(other, tol) {
+    if (!(other instanceof _Statevector)) return false;
+    if (other._numQubits !== this._numQubits) return false;
+    return this._data.equals(other._data, tol);
+  }
+  // Check equality up to global phase
+  equiv(other, tol = 1e-9) {
+    if (!(other instanceof _Statevector) || other._numQubits !== this._numQubits) return false;
+    let phase = null;
+    for (let i = 0; i < this._data.size; i++) {
+      const a = this._data.get(i);
+      const b = other._data.get(i);
+      if (a.abs() > tol) {
+        if (b.abs() < tol) return false;
+        const r4 = b.div(a);
+        if (phase === null) phase = r4;
+        else if (!phase.equals(r4, tol)) return false;
+      } else if (b.abs() > tol) {
+        return false;
+      }
+    }
+    return true;
+  }
+  toDict() {
+    const out = {};
+    for (let i = 0; i < this._data.size; i++) {
+      const bits = i.toString(2).padStart(this._numQubits, "0");
+      out[bits] = this._data.get(i);
+    }
+    return out;
+  }
+  // Measure a single qubit (or all qubits if no argument) and collapse
+  // the state. Returns a { bit, statevector } pair.
+  measure(qubit = null, rng) {
+    if (qubit == null) {
+      const probs2 = this.probabilities();
+      const idx = sampleDistribution(probs2, rng);
+      const bits = new Array(this._numQubits).fill("0");
+      for (let q = 0; q < this._numQubits; q++) bits[q] = (idx >> q & 1).toString();
+      const bitstring = bits.reverse().join("");
+      const collapsed = new Array(this._data.size).fill(Complex.ZERO);
+      collapsed[idx] = Complex.ONE;
+      return { bits: bitstring, statevector: new _Statevector(new ComplexVector(collapsed), this._numQubits) };
+    }
+    const probs = this.probabilities([qubit]);
+    const prob0 = probs[0];
+    const r4 = rng ? rng() : Math.random();
+    const outcome = r4 < prob0 ? 0 : 1;
+    const dim = this._data.size;
+    const newData = new Array(dim);
+    let normSq = 0;
+    for (let i = 0; i < dim; i++) {
+      if ((i >> qubit & 1) === outcome) {
+        newData[i] = this._data.get(i);
+        normSq += newData[i].re * newData[i].re + newData[i].im * newData[i].im;
+      } else {
+        newData[i] = Complex.ZERO;
+      }
+    }
+    const norm = Math.sqrt(normSq);
+    for (let i = 0; i < dim; i++) {
+      newData[i] = new Complex(newData[i].re / norm, newData[i].im / norm);
+    }
+    return { bit: outcome, statevector: new _Statevector(new ComplexVector(newData), this._numQubits) };
+  }
+  // Reset a qubit to |0>: measure it, and if outcome is |1>, apply X.
+  reset(qubit) {
+    const { bit, statevector } = this.measure(qubit);
+    if (bit === 0) return statevector;
+    const X = PAULI.X;
+    const dim = statevector._data.size;
+    const newData = new Array(dim);
+    for (let i = 0; i < dim; i++) {
+      const j = i ^ 1 << qubit;
+      newData[i] = statevector._data.get(j);
+    }
+    return new _Statevector(new ComplexVector(newData), this._numQubits);
+  }
+  // Partial trace: trace out the qubits NOT in `keep`, returning a
+  // DensityMatrix on the kept qubits.
+  partialTrace(qargsToKeep) {
+    const keep = Array.isArray(qargsToKeep) ? qargsToKeep : [qargsToKeep];
+    const rho = this.toOperator();
+    const traceOut = _complement(keep, this._numQubits);
+    const reducedOp = rho.partialTrace(traceOut);
+    if (!_DensityMatrixClass) {
+      throw new Error("DensityMatrix class not registered. Import quantum_info/density_matrix.js first.");
+    }
+    return new _DensityMatrixClass(reducedOp._data);
+  }
+  // Expand dimensions: tensor with |0...0> on `numQubits` additional qubits
+  // at the front (high-order bits).
+  expandDims(numQubits) {
+    const newDim = this._data.size << numQubits;
+    const newData = new Array(newDim).fill(Complex.ZERO);
+    for (let i = 0; i < this._data.size; i++) {
+      newData[i << numQubits] = this._data.get(i);
+    }
+    return new _Statevector(new ComplexVector(newData), this._numQubits + numQubits);
+  }
+  toString() {
+    const terms = [];
+    for (let i = 0; i < this._data.size; i++) {
+      const amp = this._data.get(i);
+      if (amp.abs() < 1e-10) continue;
+      const bits = i.toString(2).padStart(this._numQubits, "0");
+      terms.push(`${amp.toString()}|${bits}>`);
+    }
+    return terms.join(" + ");
+  }
+};
+function _embedGate(gate, numQubits, qubitIndices) {
+  if (typeof gate.toMatrix !== "function") {
+    throw new Error("Cannot embed gate without matrix");
+  }
+  const gateMatrix = gate.toMatrix();
+  if (gate.numQubits !== qubitIndices.length) {
+    throw new Error("embedGate: qubit count mismatch");
+  }
+  const dim = 1 << numQubits;
+  const out = ComplexMatrix2.zeros(dim, dim);
+  const k = qubitIndices.length;
+  for (let row = 0; row < dim; row++) {
+    for (let col = 0; col < dim; col++) {
+      let subRow = 0, subCol = 0, restMatches = true;
+      for (let qi = 0; qi < k; qi++) {
+        const rb = row >> qubitIndices[qi] & 1;
+        const cb = col >> qubitIndices[qi] & 1;
+        subRow |= rb << qi;
+        subCol |= cb << qi;
+      }
+      for (let q = 0; q < numQubits; q++) {
+        if (qubitIndices.indexOf(q) === -1) {
+          const rb = row >> q & 1;
+          const cb = col >> q & 1;
+          if (rb !== cb) {
+            restMatches = false;
+            break;
+          }
+        }
+      }
+      if (!restMatches) continue;
+      out.set(row, col, gateMatrix.get(subRow, subCol));
+    }
+  }
+  return out;
+}
+function _marginalProbabilities(probs, numQubits, indices) {
+  const sortedIndices = indices.slice().sort((a, b) => a - b);
+  const outDim = 1 << indices.length;
+  const out = new Array(outDim).fill(0);
+  for (let i = 0; i < probs.length; i++) {
+    let subIdx = 0;
+    for (let qi = 0; qi < indices.length; qi++) {
+      const bit = i >> indices[qi] & 1;
+      subIdx |= bit << qi;
+    }
+    out[subIdx] += probs[i];
+  }
+  return out;
+}
+_registerStatevectorClass(Statevector);
+function _complement(subset, n) {
+  const set = new Set(subset);
+  const out = [];
+  for (let i = 0; i < n; i++) {
+    if (!set.has(i)) out.push(i);
+  }
+  return out;
+}
+
 // src/library/extra_gates.js
 var r3 = (re, im = 0) => new Complex(re, im);
 var UnitaryGate = class _UnitaryGate extends Gate {
@@ -3687,6 +3783,9 @@ var UnitaryGate = class _UnitaryGate extends Gate {
   }
 };
 var DiagonalGate = class _DiagonalGate extends Gate {
+  // qiskit convention: `diag` holds the complex diagonal amplitudes
+  // (|d_i| = 1). Each entry may be a number (real amplitude), a
+  // [re, im] pair, or a Complex object.
   constructor(diag) {
     const n = Math.log2(diag.length);
     if (!Number.isInteger(n)) {
@@ -3696,10 +3795,17 @@ var DiagonalGate = class _DiagonalGate extends Gate {
     this._diag = diag.slice();
     this._matrixBuilder = (params) => {
       const d = params && params.length ? params : this._diag;
-      const dim = 1 << n;
+      const dim = 1 << Math.log2(d.length);
       const m = ComplexMatrix2.zeros(dim, dim);
       for (let i = 0; i < dim; i++) {
-        m.set(i, i, r3(Math.cos(d[i]), Math.sin(d[i])));
+        const v = d[i];
+        if (v instanceof Complex) {
+          m.set(i, i, v);
+        } else if (Array.isArray(v) && v.length === 2) {
+          m.set(i, i, new Complex(v[0], v[1]));
+        } else {
+          m.set(i, i, new Complex(v, 0));
+        }
       }
       return m;
     };
@@ -4223,82 +4329,140 @@ function weightedAdder(numStateQubits, weights = null, numSumQubits = null) {
   const totalQubits = numStateQubits + ns;
   const qc = new QuantumCircuit(totalQubits);
   const sumStart = numStateQubits;
-  for (let i = 0; i < ns; i++) {
-    qc.h(sumStart + i);
-    for (let j = i + 1; j < ns; j++) {
-      qc.cp(Math.PI / Math.pow(2, j - i), sumStart + i, sumStart + j);
+  const N = 1 << ns;
+  for (let j = ns - 1; j >= 0; j--) {
+    qc.h(sumStart + j);
+    for (let kk = j - 1; kk >= 0; kk--) {
+      qc.cp(Math.PI / Math.pow(2, j - kk), sumStart + kk, sumStart + j);
     }
+  }
+  for (let i = 0; i < ns / 2; i++) {
+    qc.swap(sumStart + i, sumStart + ns - 1 - i);
   }
   for (let i = 0; i < numStateQubits; i++) {
     if (w[i] === 0) continue;
     for (let k = 0; k < ns; k++) {
-      const angle = 2 * Math.PI * w[i] / Math.pow(2, k + 1);
-      if (Math.abs(angle) > 1e-12) {
-        qc.cp(angle, i, sumStart + ns - 1 - k);
+      const angle = 2 * Math.PI * w[i] * Math.pow(2, k) / N;
+      const reduced = angle % (2 * Math.PI);
+      if (Math.abs(reduced) > 1e-12) {
+        qc.cp(reduced, i, sumStart + k);
       }
     }
   }
-  for (let i = ns - 1; i >= 0; i--) {
-    for (let j = ns - 1; j > i; j--) {
-      qc.cp(-Math.PI / Math.pow(2, j - i), sumStart + i, sumStart + j);
+  const half = Math.floor(ns / 2);
+  for (let i = half - 1; i >= 0; i--) {
+    qc.swap(sumStart + i, sumStart + ns - 1 - i);
+  }
+  for (let j = 0; j < ns; j++) {
+    for (let kk = 0; kk < j; kk++) {
+      qc.cp(-Math.PI / Math.pow(2, j - kk), sumStart + kk, sumStart + j);
     }
-    qc.h(sumStart + i);
+    qc.h(sumStart + j);
   }
   return qc;
 }
 function draperQFTAdder(numStateQubits) {
-  const totalQubits = 2 * numStateQubits;
+  const n = numStateQubits;
+  const totalQubits = 2 * n;
   const qc = new QuantumCircuit(totalQubits);
   const aStart = 0;
-  const bStart = numStateQubits;
-  for (let i = 0; i < numStateQubits; i++) {
-    qc.h(bStart + i);
-    for (let j = i + 1; j < numStateQubits; j++) {
-      qc.cp(Math.PI / Math.pow(2, j - i), bStart + i, bStart + j);
+  const bStart = n;
+  const N = 1 << n;
+  for (let j = n - 1; j >= 0; j--) {
+    qc.h(bStart + j);
+    for (let kk = j - 1; kk >= 0; kk--) {
+      qc.cp(Math.PI / Math.pow(2, j - kk), bStart + kk, bStart + j);
     }
   }
-  for (let i = 0; i < numStateQubits; i++) {
-    for (let j = 0; j <= i; j++) {
-      const angle = Math.PI / Math.pow(2, i - j);
-      qc.cp(angle, aStart + numStateQubits - 1 - j, bStart + numStateQubits - 1 - i);
+  for (let i = 0; i < n / 2; i++) {
+    qc.swap(bStart + i, bStart + n - 1 - i);
+  }
+  for (let i = 0; i < n; i++) {
+    for (let kk = 0; kk < n; kk++) {
+      const angle = 2 * Math.PI * Math.pow(2, i + kk) / N;
+      const reduced = angle % (2 * Math.PI);
+      if (Math.abs(reduced) > 1e-12) {
+        qc.cp(reduced, aStart + i, bStart + kk);
+      }
     }
   }
-  for (let i = numStateQubits - 1; i >= 0; i--) {
-    for (let j = numStateQubits - 1; j > i; j--) {
-      qc.cp(-Math.PI / Math.pow(2, j - i), bStart + i, bStart + j);
+  const half = Math.floor(n / 2);
+  for (let i = half - 1; i >= 0; i--) {
+    qc.swap(bStart + i, bStart + n - 1 - i);
+  }
+  for (let j = 0; j < n; j++) {
+    for (let kk = 0; kk < j; kk++) {
+      qc.cp(-Math.PI / Math.pow(2, j - kk), bStart + kk, bStart + j);
     }
-    qc.h(bStart + i);
+    qc.h(bStart + j);
   }
   return qc;
 }
 function cdkmRippleCarryAdder(numStateQubits) {
-  const totalQubits = 2 * numStateQubits + 1;
+  const n = numStateQubits;
+  const totalQubits = 2 * n + 1;
   const qc = new QuantumCircuit(totalQubits);
-  const aStart = 0;
-  const bStart = numStateQubits;
-  const carryQubit = 2 * numStateQubits;
-  for (let i = 0; i < numStateQubits; i++) {
-    const a = aStart + i;
-    const b = bStart + i;
-    const c = i === 0 ? carryQubit : bStart + i - 1;
-    qc.cx(a, c);
-    qc.cx(a, b);
-    qc.ccx(b, c, a);
+  const ancilla = 2 * n;
+  for (let i = 0; i < n; i++) {
+    const cWire = i === 0 ? ancilla : i - 1;
+    const bWire = n + i;
+    const aWire = i;
+    qc.cx(aWire, bWire);
+    qc.cx(aWire, cWire);
+    qc.ccx(cWire, bWire, aWire);
+  }
+  for (let i = n - 1; i >= 0; i--) {
+    const cWire = i === 0 ? ancilla : i - 1;
+    const bWire = n + i;
+    const aWire = i;
+    qc.ccx(cWire, bWire, aWire);
+    qc.cx(cWire, bWire);
+    qc.cx(aWire, cWire);
+    qc.cx(aWire, bWire);
   }
   return qc;
 }
 function hrsCumulativeMultiplier(numStateQubits) {
-  const totalQubits = 3 * numStateQubits + 1;
+  const n = numStateQubits;
+  const totalQubits = 3 * n + 1;
   const qc = new QuantumCircuit(totalQubits);
   const aStart = 0;
-  const bStart = numStateQubits;
-  const prodStart = 2 * numStateQubits;
-  const carryQubit = 3 * numStateQubits;
-  for (let i = 0; i < numStateQubits; i++) {
-    for (let j = 0; j < numStateQubits; j++) {
-      if (i + j >= numStateQubits) break;
-      qc.ccx(bStart + i, aStart + j, prodStart + i + j);
+  const bStart = n;
+  const prodStart = 2 * n;
+  const nf = n + 1;
+  const N = 1 << nf;
+  const fourier = [];
+  for (let kk = 0; kk < nf; kk++) fourier.push(prodStart + kk);
+  for (let j = nf - 1; j >= 0; j--) {
+    qc.h(fourier[j]);
+    for (let kk = j - 1; kk >= 0; kk--) {
+      qc.cp(Math.PI / Math.pow(2, j - kk), fourier[kk], fourier[j]);
     }
+  }
+  const half = Math.floor(nf / 2);
+  for (let i = 0; i < half; i++) qc.swap(fourier[i], fourier[nf - 1 - i]);
+  for (let i = 0; i < n; i++) {
+    for (let j = 0; j < n; j++) {
+      const shift = i + j;
+      for (let kk = 0; kk < nf; kk++) {
+        const angle = 2 * Math.PI * Math.pow(2, shift + kk) / N;
+        const reduced = angle % (2 * Math.PI);
+        if (Math.abs(reduced) < 1e-12) continue;
+        const t = reduced / 2;
+        qc.cp(t, bStart + i, fourier[kk]);
+        qc.cx(bStart + i, aStart + j);
+        qc.cp(-t, aStart + j, fourier[kk]);
+        qc.cx(bStart + i, aStart + j);
+        qc.cp(t, aStart + j, fourier[kk]);
+      }
+    }
+  }
+  for (let i = half - 1; i >= 0; i--) qc.swap(fourier[i], fourier[nf - 1 - i]);
+  for (let j = 0; j < nf; j++) {
+    for (let kk = 0; kk < j; kk++) {
+      qc.cp(-Math.PI / Math.pow(2, j - kk), fourier[kk], fourier[j]);
+    }
+    qc.h(fourier[j]);
   }
   return qc;
 }
@@ -4482,9 +4646,19 @@ function twoLocal(numQubits, rotationBlocks = ["ry"], entanglementBlocks = ["cx"
   return qc;
 }
 function graphState(numQubits, edges) {
+  if (Array.isArray(numQubits)) {
+    edges = numQubits;
+    numQubits = null;
+  }
+  if (numQubits == null) {
+    numQubits = 0;
+    for (const [i, j] of edges || []) {
+      numQubits = Math.max(numQubits, i + 1, j + 1);
+    }
+  }
   const qc = new QuantumCircuit(numQubits);
   for (let q = 0; q < numQubits; q++) qc.h(q);
-  for (const [i, j] of edges) qc.cz(i, j);
+  for (const [i, j] of edges || []) qc.cz(i, j);
   return qc;
 }
 function pauliEvolution(pauliLabel, time) {
@@ -4657,6 +4831,18 @@ var DensityMatrix = class _DensityMatrix {
   }
   static fromLabel(label) {
     return _DensityMatrix.fromStatevector(Statevector.fromLabel(label));
+  }
+  // qiskit name: from_instruction accepts a QuantumCircuit (delegates to
+  // fromCircuit) or a single gate/instruction with a matrix.
+  static fromInstruction(instruction) {
+    if (instruction && instruction.data) {
+      return _DensityMatrix.fromCircuit(instruction);
+    }
+    const nq = instruction.numQubits;
+    const mat = instruction.toMatrix();
+    const dm0 = _DensityMatrix.fromStatevector(Statevector.zero(nq));
+    const evolved = mat.mul(dm0._data).mul(mat.dagger());
+    return new _DensityMatrix(evolved, nq);
   }
   static zero(numQubits) {
     return new _DensityMatrix(ComplexMatrix2.zeros(1 << numQubits), numQubits);
@@ -5364,6 +5550,10 @@ var StabilizerState = class _StabilizerState {
   constructor(clifford) {
     if (clifford instanceof Clifford) {
       this.clifford = clifford;
+    } else if (clifford instanceof _StabilizerState) {
+      this.clifford = clifford.clifford.copy();
+    } else if (clifford && clifford.data && typeof clifford.toGate === "function") {
+      this.clifford = Clifford.fromCircuit(clifford);
     } else {
       this.clifford = new Clifford(clifford);
     }
@@ -6552,6 +6742,24 @@ var StatevectorSimulator = class {
     });
   }
   _runOne(circuit, shots, options) {
+    let lastUnitaryIdx = -1;
+    for (let i = 0; i < circuit.data.length; i++) {
+      const nm = circuit.data[i].operation.name;
+      if (nm !== "measure" && nm !== "reset" && nm !== "barrier" && nm !== "delay" && nm !== "if_else" && nm !== "whileLoop") {
+        lastUnitaryIdx = i;
+      }
+    }
+    let allMeasuresFinal = true;
+    for (let i = 0; i < circuit.data.length; i++) {
+      if (circuit.data[i].operation.name === "measure" && i < lastUnitaryIdx) {
+        allMeasuresFinal = false;
+        break;
+      }
+    }
+    return allMeasuresFinal ? this._runFinalMeasures(circuit, shots, options) : this._runMidCircuit(circuit, shots, options);
+  }
+  // Fast path: all measurements are at the end of the circuit.
+  _runFinalMeasures(circuit, shots, options) {
     const n = circuit.numQubits;
     const state = this.initial_statevector ? new ComplexVector(this.initial_statevector.data.slice()) : ComplexVector.zeros(1 << n);
     if (!this.initial_statevector) state.data[0] = Complex.ONE;
@@ -6622,6 +6830,69 @@ var StatevectorSimulator = class {
       time_taken: 0
     };
   }
+  // Mid-circuit measurement path: per-shot trajectories with in-place
+  // collapse at each measure gate, so a measure followed by more gates
+  // behaves correctly (the state after the measure is the collapsed one).
+  _runMidCircuit(circuit, shots, options) {
+    const n = circuit.numQubits;
+    const counts = {};
+    const memory = new Array(shots);
+    let lastState = null;
+    for (let shot = 0; shot < shots; shot++) {
+      const state = ComplexVector.zeros(1 << n);
+      state.data[0] = Complex.ONE;
+      const measuredBits = new Array(circuit.numClbits).fill(0);
+      for (const ci of circuit.data) {
+        const op = ci.operation;
+        if (op.name === "barrier" || op.name === "delay") continue;
+        if (op.name === "measure") {
+          const qIdx = circuit._qubit_index.get(ci.qubits[0]);
+          const cIdx = circuit._clbit_index.get(ci.clbits[0]);
+          const prob1 = _probOfOne(state, qIdx);
+          if (randomUniform() < prob1) {
+            _projectToOne(state, qIdx, Math.sqrt(prob1));
+            measuredBits[cIdx] = 1;
+          } else {
+            _projectToZero(state, qIdx, Math.sqrt(1 - prob1));
+            measuredBits[cIdx] = 0;
+          }
+          continue;
+        }
+        if (op.name === "reset") {
+          const qIdx = circuit._qubit_index.get(ci.qubits[0]);
+          const prob0 = _probOfZero(state, qIdx);
+          if (randomUniform() < prob0) {
+            _projectToZero(state, qIdx, Math.sqrt(prob0));
+          } else {
+            _projectToOne(state, qIdx, Math.sqrt(1 - prob0));
+          }
+          continue;
+        }
+        if (op.name === "if_else" || op.name === "whileLoop") continue;
+        if (typeof op.toMatrix !== "function") {
+          throw new Error(`Cannot simulate ${op.name} (no matrix)`);
+        }
+        const gateMatrix = op.toMatrix();
+        const qubitIndices = ci.qubits.map((q) => circuit._qubit_index.get(q));
+        _applyGateInPlace(state, gateMatrix, op.numQubits, qubitIndices);
+      }
+      const key = measuredBits.slice().reverse().join("");
+      counts[key] = (counts[key] || 0) + 1;
+      memory[shot] = key;
+      lastState = state;
+    }
+    return {
+      success: true,
+      shots,
+      data: {
+        statevector: lastState ? new ComplexVector(lastState.data.slice()) : null,
+        counts: new Counts(counts),
+        memory
+      },
+      status: "DONE",
+      time_taken: 0
+    };
+  }
 };
 function _probOfZero(state, qIdx) {
   let p0 = 0;
@@ -6629,6 +6900,9 @@ function _probOfZero(state, qIdx) {
     if ((i >> qIdx & 1) === 0) p0 += state.data[i].abs2();
   }
   return p0;
+}
+function _probOfOne(state, qIdx) {
+  return 1 - _probOfZero(state, qIdx);
 }
 function _projectToZero(state, qIdx, norm) {
   for (let i = 0; i < state.size; i++) {
@@ -6678,8 +6952,29 @@ var QasmSimulator = class {
     }
     return this._runIdeal(circuit, shots, options);
   }
-  // Ideal simulation: statevector + sampling
+  // Ideal simulation: statevector + sampling. If every measurement appears
+  // after the last unitary gate (the common "measure at the end" pattern),
+  // evolve the state once and sample from the final distribution. Otherwise
+  // measurements collapse the state mid-circuit, so we evolve per shot.
   _runIdeal(circuit, shots, options) {
+    let lastUnitaryIdx = -1;
+    for (let i = 0; i < circuit.data.length; i++) {
+      const nm = circuit.data[i].operation.name;
+      if (nm !== "measure" && nm !== "reset" && nm !== "barrier" && nm !== "delay" && nm !== "if_else" && nm !== "whileLoop") {
+        lastUnitaryIdx = i;
+      }
+    }
+    let allMeasuresFinal = true;
+    for (let i = 0; i < circuit.data.length; i++) {
+      if (circuit.data[i].operation.name === "measure" && i < lastUnitaryIdx) {
+        allMeasuresFinal = false;
+        break;
+      }
+    }
+    return allMeasuresFinal ? this._runIdealFinalMeasures(circuit, shots, options) : this._runIdealMidCircuit(circuit, shots, options);
+  }
+  // Fast path: all measurements are at the end of the circuit.
+  _runIdealFinalMeasures(circuit, shots, options) {
     const n = circuit.numQubits;
     const state = ComplexVector.zeros(1 << n);
     state.data[0] = Complex.ONE;
@@ -6737,7 +7032,64 @@ var QasmSimulator = class {
       status: "DONE"
     };
   }
-  // Noisy simulation: density matrix evolution with Kraus operators
+  // Correct path for mid-circuit measurements: evolve per shot and collapse
+  // the state in place at each measure (same trajectory approach as the
+  // noisy simulator, without noise application).
+  _runIdealMidCircuit(circuit, shots, options) {
+    const n = circuit.numQubits;
+    const counts = {};
+    const memory = new Array(shots);
+    for (let shot = 0; shot < shots; shot++) {
+      const state = ComplexVector.zeros(1 << n);
+      state.data[0] = Complex.ONE;
+      const measuredBits = new Array(circuit.numClbits).fill(0);
+      for (const ci of circuit.data) {
+        const op = ci.operation;
+        if (op.name === "barrier" || op.name === "delay") continue;
+        if (op.name === "measure") {
+          const qIdx = circuit._qubit_index.get(ci.qubits[0]);
+          const cIdx = circuit._clbit_index.get(ci.clbits[0]);
+          const prob1 = _probOfOne2(state, qIdx);
+          if (randomUniform() < prob1) {
+            _projectToOne2(state, qIdx, Math.sqrt(prob1));
+            measuredBits[cIdx] = 1;
+          } else {
+            _projectToZero2(state, qIdx, Math.sqrt(1 - prob1));
+            measuredBits[cIdx] = 0;
+          }
+          continue;
+        }
+        if (op.name === "reset") {
+          const qIdx = circuit._qubit_index.get(ci.qubits[0]);
+          const prob0 = _probOfZero2(state, qIdx);
+          if (randomUniform() < prob0) {
+            _projectToZero2(state, qIdx, Math.sqrt(prob0));
+          } else {
+            _projectToOne2(state, qIdx, Math.sqrt(1 - prob0));
+          }
+          continue;
+        }
+        if (op.name === "if_else" || op.name === "whileLoop") continue;
+        if (typeof op.toMatrix !== "function") continue;
+        const gateMatrix = op.toMatrix();
+        const qubitIndices = ci.qubits.map((q) => circuit._qubit_index.get(q));
+        _applyGateInPlace2(state, gateMatrix, op.numQubits, qubitIndices);
+      }
+      const key = measuredBits.slice().reverse().join("");
+      counts[key] = (counts[key] || 0) + 1;
+      memory[shot] = key;
+    }
+    return {
+      success: true,
+      shots,
+      data: { counts: new Counts(counts), memory },
+      status: "DONE"
+    };
+  }
+  // Noisy simulation: density matrix evolution with Kraus operators.
+  // For each shot, we evolve a pure state and apply noise stochastically
+  // (trajectory method). This is more efficient than density matrix for
+  // large numbers of shots.
   _runNoisy(circuit, shots, noiseModel, options) {
     const n = circuit.numQubits;
     const counts = {};
@@ -6764,7 +7116,7 @@ var QasmSimulator = class {
         if (op.name === "measure") {
           const qIdx = circuit._qubit_index.get(ci.qubits[0]);
           const cIdx = circuit._clbit_index.get(ci.clbits[0]);
-          const prob1 = _probOfOne(state, qIdx);
+          const prob1 = _probOfOne2(state, qIdx);
           if (randomUniform() < prob1) {
             _projectToOne2(state, qIdx, Math.sqrt(prob1));
             measuredBits[cIdx] = 1;
@@ -6862,7 +7214,7 @@ function _probOfZero2(state, qIdx) {
   }
   return p0;
 }
-function _probOfOne(state, qIdx) {
+function _probOfOne2(state, qIdx) {
   let p1 = 0;
   for (let i = 0; i < state.size; i++) {
     if ((i >> qIdx & 1) === 1) p1 += state.data[i].abs2();
@@ -7236,718 +7588,6 @@ function combineErrors(...errors) {
   }
   return result;
 }
-
-// src/transpiler/transpiler.js
-var DEFAULT_BASIS = ["cx", "id", "rz", "sx", "x"];
-var DECOMP_RULES = {
-  "h": () => [
-    ["rz", [0], [Math.PI / 2]],
-    ["sx", [0], []],
-    ["rz", [0], [Math.PI / 2]]
-  ],
-  "y": () => [
-    ["sx", [0], []],
-    ["sx", [0], []],
-    ["rz", [0], [Math.PI]]
-  ],
-  "z": () => [["rz", [0], [Math.PI]]],
-  "s": () => [["rz", [0], [Math.PI / 2]]],
-  "sdg": () => [["rz", [0], [-Math.PI / 2]]],
-  "t": () => [["rz", [0], [Math.PI / 4]]],
-  "tdg": () => [["rz", [0], [-Math.PI / 4]]],
-  "sx": () => null,
-  "sxdg": () => [
-    ["sx", [0], []],
-    ["x", [0], []]
-  ],
-  "rx": (params) => [
-    ["h", [0], []],
-    ["rz", [0], [params[0]]],
-    ["h", [0], []]
-  ],
-  "ry": (params) => [
-    // RY(theta) = RZ(-pi/2) H RZ(theta) H RZ(pi/2).
-    ["rz", [0], [Math.PI / 2]],
-    ["h", [0], []],
-    ["rz", [0], [params[0]]],
-    ["h", [0], []],
-    ["rz", [0], [-Math.PI / 2]]
-  ],
-  "p": (params) => [["rz", [0], [params[0]]]],
-  "u1": (params) => [["rz", [0], [params[0]]]],
-  "u2": (params) => [
-    // U2(phi, lambda) = RZ(phi) H RZ(lambda) up to global phase.
-    ["rz", [0], [params[1]]],
-    ["h", [0], []],
-    ["rz", [0], [params[0]]]
-  ],
-  "u3": (params) => [
-    // U3(theta, phi, lambda) = RZ(phi) H RZ(theta) H RZ(lambda) up to global phase.
-    ["rz", [0], [params[2]]],
-    ["h", [0], []],
-    ["rz", [0], [params[0]]],
-    ["h", [0], []],
-    ["rz", [0], [params[1]]]
-  ],
-  "u": (params) => [
-    ["rz", [0], [params[2]]],
-    ["h", [0], []],
-    ["rz", [0], [params[0]]],
-    ["h", [0], []],
-    ["rz", [0], [params[1]]]
-  ],
-  "cy": () => [
-    ["sdg", [1], []],
-    ["cx", [0, 1], []],
-    ["s", [1], []]
-  ],
-  "cz": () => [
-    ["h", [1], []],
-    ["cx", [0, 1], []],
-    ["h", [1], []]
-  ],
-  "ch": () => [
-    // CH = S(target) H(target) CX(control, target) H(target) Sdg(target).
-    ["s", [1], []],
-    ["h", [1], []],
-    ["cx", [0, 1], []],
-    ["h", [1], []],
-    ["sdg", [1], []]
-  ],
-  "swap": () => [
-    ["cx", [0, 1], []],
-    ["cx", [1, 0], []],
-    ["cx", [0, 1], []]
-  ],
-  "iswap": () => [
-    // iSWAP = S(0) S(1) H(0) CX(0,1) CX(1,0) H(1) (verified up to global phase).
-    ["s", [0], []],
-    ["s", [1], []],
-    ["h", [0], []],
-    ["cx", [0, 1], []],
-    ["cx", [1, 0], []],
-    ["h", [1], []]
-  ],
-  "ccx": () => [
-    ["h", [2], []],
-    ["cx", [1, 2], []],
-    ["tdg", [2], []],
-    ["cx", [0, 2], []],
-    ["t", [2], []],
-    ["cx", [1, 2], []],
-    ["tdg", [2], []],
-    ["cx", [0, 2], []],
-    ["t", [1], []],
-    ["t", [2], []],
-    ["cx", [0, 1], []],
-    ["h", [2], []],
-    ["t", [0], []],
-    ["tdg", [1], []],
-    ["cx", [0, 1], []]
-  ],
-  "cswap": () => [
-    ["cx", [2, 1], []],
-    ["ccx", [0, 1, 2], []],
-    ["cx", [2, 1], []]
-  ],
-  "crx": (params) => [
-    // CRX(theta) = RZ(-pi/2) RY(theta/2) CX RY(-theta/2) CX RZ(pi/2) on target.
-    ["rz", [1], [-Math.PI / 2]],
-    ["ry", [1], [params[0] / 2]],
-    ["cx", [0, 1], []],
-    ["ry", [1], [-params[0] / 2]],
-    ["cx", [0, 1], []],
-    ["rz", [1], [Math.PI / 2]]
-  ],
-  "cry": (params) => [
-    // CRY(theta) = RY(theta/2) CX RY(-theta/2) CX on target.
-    ["ry", [1], [params[0] / 2]],
-    ["cx", [0, 1], []],
-    ["ry", [1], [-params[0] / 2]],
-    ["cx", [0, 1], []]
-  ],
-  "crz": (params) => [
-    // CRZ(theta) = RZ(theta/2) CX RZ(-theta/2) CX on target.
-    ["rz", [1], [params[0] / 2]],
-    ["cx", [0, 1], []],
-    ["rz", [1], [-params[0] / 2]],
-    ["cx", [0, 1], []]
-  ],
-  "cp": (params) => [
-    // CP(theta) = RZ(theta/2) on control, CX, RZ(-theta/2) on target, CX, RZ(theta/2) on target.
-    ["rz", [0], [params[0] / 2]],
-    ["cx", [0, 1], []],
-    ["rz", [1], [-params[0] / 2]],
-    ["cx", [0, 1], []],
-    ["rz", [1], [params[0] / 2]]
-  ],
-  "rzz": (params) => [
-    ["cx", [0, 1], []],
-    ["rz", [1], [params[0]]],
-    ["cx", [0, 1], []]
-  ],
-  "rxx": (params) => [
-    ["h", [0], []],
-    ["h", [1], []],
-    ["cx", [0, 1], []],
-    ["rz", [1], [params[0]]],
-    ["cx", [0, 1], []],
-    ["h", [1], []],
-    ["h", [0], []]
-  ],
-  "ryy": (params) => [
-    // RYY(theta) = RY(-pi/2) on both, CX, RZ(theta) on target, CX, RY(pi/2) on both.
-    ["ry", [0], [-Math.PI / 2]],
-    ["ry", [1], [-Math.PI / 2]],
-    ["cx", [0, 1], []],
-    ["rz", [1], [params[0]]],
-    ["cx", [0, 1], []],
-    ["ry", [0], [Math.PI / 2]],
-    ["ry", [1], [Math.PI / 2]]
-  ]
-};
-function decomposeGate(gateName, params, basis) {
-  basis = basis || DEFAULT_BASIS;
-  if (basis.indexOf(gateName) !== -1) {
-    return [[gateName, [0], params]];
-  }
-  const rule = DECOMP_RULES[gateName];
-  if (!rule) return null;
-  const expansion = rule(params || []);
-  if (expansion == null) return null;
-  const result = [];
-  for (const [name, qubits, p] of expansion) {
-    if (basis.indexOf(name) !== -1) {
-      result.push([name, qubits, p]);
-    } else {
-      const sub = decomposeGate(name, p, basis);
-      if (!sub) return null;
-      for (const [subName, subQubits, subP] of sub) {
-        const mappedQubits = subQubits.map((qi) => qubits[qi]);
-        result.push([subName, mappedQubits, subP]);
-      }
-    }
-  }
-  return result;
-}
-function transpile(circuits2, options = {}) {
-  const basis = options.basisGates || DEFAULT_BASIS;
-  const optimizationLevel = options.optimization_level !== void 0 ? options.optimization_level : 1;
-  const single = !Array.isArray(circuits2) || circuits2 instanceof QuantumCircuit;
-  const list = single ? [circuits2] : circuits2;
-  const transpiled = list.map((c) => _transpileOne(c, basis, optimizationLevel, options));
-  return single ? transpiled[0] : transpiled;
-}
-function _transpileOne(circuit, basis, optLevel, options) {
-  const out = new QuantumCircuit();
-  const qubitMap = /* @__PURE__ */ new Map();
-  const clbitMap = /* @__PURE__ */ new Map();
-  if (circuit.qregs.length === 0) {
-    const newReg = new QuantumRegister(circuit.numQubits, "q");
-    out.addRegister(newReg);
-    for (let i = 0; i < circuit.numQubits; i++) qubitMap.set(circuit.qubits[i], newReg._bits[i]);
-  } else {
-    for (const r4 of circuit.qregs) {
-      const newReg = new QuantumRegister(r4.size, r4.name);
-      out.addRegister(newReg);
-      for (let i = 0; i < r4.size; i++) qubitMap.set(r4._bits[i], newReg._bits[i]);
-    }
-  }
-  if (circuit.cregs.length > 0) {
-    for (const r4 of circuit.cregs) {
-      const newReg = new ClassicalRegister(r4.size, r4.name);
-      out.addRegister(newReg);
-      for (let i = 0; i < r4.size; i++) clbitMap.set(r4._bits[i], newReg._bits[i]);
-    }
-  } else if (circuit.numClbits > 0) {
-    const newReg = new ClassicalRegister(circuit.numClbits, "c");
-    out.addRegister(newReg);
-    for (let i = 0; i < circuit.numClbits; i++) clbitMap.set(circuit.clbits[i], newReg._bits[i]);
-  }
-  out.name = circuit.name + "_transpiled";
-  out.globalPhase = circuit.globalPhase;
-  const remapQubits = (qs) => qs.map((q) => qubitMap.get(q) || q);
-  const remapClbits = (cs) => cs.map((c) => clbitMap.get(c) || c);
-  for (const ci of circuit.data) {
-    const opName = ci.operation.name;
-    const newQubits = remapQubits(ci.qubits);
-    const newClbits = remapClbits(ci.clbits);
-    if (opName === "barrier") {
-      out.barrier(newQubits);
-      continue;
-    }
-    if (opName === "measure") {
-      out.append(ci.operation.copy(), newQubits, newClbits);
-      continue;
-    }
-    if (opName === "reset") {
-      out.append(ci.operation.copy(), newQubits);
-      continue;
-    }
-    if (opName === "delay") {
-      out.append(ci.operation.copy(), newQubits);
-      continue;
-    }
-    if (opName === "if_else" || opName === "whileLoop") {
-      out.data.push(new CircuitInstruction(ci.operation.copy(), [], []));
-      continue;
-    }
-    const params = ci.operation.params || [];
-    if (basis.indexOf(opName) !== -1) {
-      out.append(ci.operation.copy(), newQubits);
-      continue;
-    }
-    const expansion = decomposeGate(opName, params, basis);
-    if (!expansion) {
-      out.append(ci.operation.copy(), newQubits);
-      continue;
-    }
-    for (const [name, qubitOffsets, p] of expansion) {
-      const mappedQubits = qubitOffsets.map((qi) => newQubits[qi]);
-      const gate = _makeBasicGate(name, p);
-      out.append(gate, mappedQubits);
-    }
-  }
-  if (optLevel >= 1) _removeAdjacentInverseGates(out);
-  if (optLevel >= 2) _commuteCZ(out);
-  return out;
-}
-function _makeBasicGate(name, params) {
-  params = params || [];
-  if (standard_gates_exports) {
-    const factories = {
-      "h": makeHGate,
-      "x": makeXGate,
-      "y": makeYGate,
-      "z": makeZGate,
-      "s": makeSGate,
-      "sdg": makeSdgGate,
-      "t": makeTGate,
-      "tdg": makeTdgGate,
-      "sx": makeSxGate,
-      "sxdg": makeSxdgGate,
-      "id": makeIGate,
-      "cx": makeCXGate,
-      "cy": makeCYGate,
-      "cz": makeCZGate,
-      "ch": makeCHGate,
-      "csx": makeCSXGate,
-      "swap": makeSwapGate,
-      "iswap": makeISwapGate,
-      "dcx": makeDCXGate,
-      "ccx": makeCCXGate,
-      "cswap": makeCSwapGate
-    };
-    const factory = factories[name];
-    if (factory) return factory();
-  }
-  if (generalized_gates_exports) {
-    const paramFactories = {
-      "rx": makeRXGate,
-      "ry": makeRYGate,
-      "rz": makeRZGate,
-      "p": makePGate,
-      "u1": makeU1Gate,
-      "u2": makeU2Gate,
-      "u3": makeU3Gate,
-      "u": makeUGate,
-      "rxx": makeRXXGate,
-      "ryy": makeRYYGate,
-      "rzz": makeRZZGate,
-      "rzx": makeRZXGate
-    };
-    const factory = paramFactories[name];
-    if (factory) return factory.apply(null, params);
-  }
-  if (generalized_gates_exports) {
-    const controlledBases = {
-      "cp": makePGate,
-      "crx": makeRXGate,
-      "cry": makeRYGate,
-      "crz": makeRZGate,
-      "cu1": makeU1Gate,
-      "cu3": makeU3Gate,
-      "cu": makeUGate
-    };
-    const baseFactory = controlledBases[name];
-    if (baseFactory) {
-      const base = baseFactory.apply(null, params);
-      const cg = new ControlledGate(base, 1);
-      cg.name = name;
-      return cg;
-    }
-  }
-  const numQubits = name === "cx" || name === "cy" || name === "cz" || name === "ch" || name === "swap" || name === "iswap" || name === "cp" || name === "crx" || name === "cry" || name === "crz" || name === "rxx" || name === "ryy" || name === "rzz" || name === "rzx" || name === "csx" || name === "cu" || name === "cu1" || name === "cu3" || name === "dcx" ? 2 : name === "ccx" || name === "cswap" ? 3 : 1;
-  return new Gate(name, numQubits, params);
-}
-function _removeAdjacentInverseGates(circuit) {
-  const newData = [];
-  for (const ci of circuit.data) {
-    if (newData.length === 0) {
-      newData.push(ci);
-      continue;
-    }
-    const prev = newData[newData.length - 1];
-    if (prev.qubits.length === ci.qubits.length && prev.qubits.every((q, i) => q === ci.qubits[i]) && prev.operation.name === ci.operation.name + "_dg") {
-      newData.pop();
-      continue;
-    }
-    if (prev.qubits.length === ci.qubits.length && prev.qubits.every((q, i) => q === ci.qubits[i]) && ci.operation.name === prev.operation.name + "_dg") {
-      newData.pop();
-      continue;
-    }
-    const selfInverse = ["h", "x", "y", "z", "cx", "cz", "swap"];
-    if (selfInverse.indexOf(prev.operation.name) !== -1 && prev.operation.name === ci.operation.name && prev.qubits.length === ci.qubits.length && prev.qubits.every((q, i) => q === ci.qubits[i])) {
-      newData.pop();
-      continue;
-    }
-    newData.push(ci);
-  }
-  circuit.data = newData;
-}
-function _commuteCZ(circuit) {
-  const newData = [];
-  const pendingCZ = [];
-  for (const ci of circuit.data) {
-    if (ci.operation.name === "cz") {
-      pendingCZ.push(ci);
-      continue;
-    }
-    const opName = ci.operation.name;
-    const commutesWithCZ = ["z", "s", "sdg", "t", "tdg", "rz", "u1", "p", "id", "measure", "reset", "barrier"];
-    if (commutesWithCZ.includes(opName) && pendingCZ.length > 0) {
-      newData.push(ci);
-      for (const cz of pendingCZ) {
-        if (cz.qubits.includes(ci.qubits[0])) {
-          newData.push(cz);
-        } else {
-          newData.push(cz);
-        }
-      }
-      pendingCZ.length = 0;
-    } else {
-      for (const cz of pendingCZ) newData.push(cz);
-      pendingCZ.length = 0;
-      newData.push(ci);
-    }
-  }
-  for (const cz of pendingCZ) newData.push(cz);
-  circuit.data = newData;
-  return circuit;
-}
-var PassManager = class {
-  constructor() {
-    this.passes = [];
-  }
-  append(pass) {
-    this.passes.push(pass);
-  }
-  run(circuitOrDag) {
-    let c = circuitOrDag;
-    for (const pass of this.passes) {
-      if (typeof pass === "function") {
-        c = pass(c);
-      } else if (pass && typeof pass.run === "function") {
-        c = pass.run(c);
-      }
-    }
-    return c;
-  }
-};
-var PassManagerConfig = class {
-  constructor(kwargs) {
-    this.basisGates = kwargs.basisGates || DEFAULT_BASIS;
-    this.optimization_level = kwargs.optimization_level || 0;
-    this.initial_layout = kwargs.initial_layout || null;
-    this.routing_method = kwargs.routing_method || "basic";
-  }
-};
-function presetPassManager(optimizationLevel = 1, backend = null, basisGates = null) {
-  const pm = new PassManager();
-  const basis = basisGates || backend && backend.basisGates || DEFAULT_BASIS;
-  pm.append((c) => transpile(c, { basisGates: basis, optimization_level: optimizationLevel }));
-  return pm;
-}
-
-// src/transpiler/layout.js
-var Layout = class _Layout {
-  constructor(mapping = null) {
-    this._p2v = /* @__PURE__ */ new Map();
-    this._v2p = /* @__PURE__ */ new Map();
-    if (mapping) {
-      for (const [k, v] of Object.entries(mapping)) {
-        const phys = parseInt(k, 10);
-        if (!isNaN(phys)) {
-          this.setPhysical(phys, v);
-        } else {
-          this.setVirtual(k, parseInt(v, 10));
-        }
-      }
-    }
-  }
-  static trivial(numQubits) {
-    const layout = new _Layout();
-    for (let i = 0; i < numQubits; i++) {
-      layout.setPhysical(i, i);
-    }
-    return layout;
-  }
-  static from_dict(d) {
-    const layout = new _Layout();
-    for (const [k, v] of Object.entries(d)) {
-      layout.setPhysical(parseInt(k, 10), v);
-    }
-    return layout;
-  }
-  static generate_trivial(numQubits, qubits) {
-    return _Layout.trivial(numQubits);
-  }
-  static generate_from_integers(intList) {
-    const layout = new _Layout();
-    intList.forEach((v, p) => layout.setPhysical(p, v));
-    return layout;
-  }
-  setPhysical(phys, virtual) {
-    if (this._p2v.has(phys)) {
-      const oldVirt = this._p2v.get(phys);
-      this._v2p.delete(oldVirt);
-    }
-    if (this._v2p.has(virtual)) {
-      const oldPhys = this._v2p.get(virtual);
-      this._p2v.delete(oldPhys);
-    }
-    this._p2v.set(phys, virtual);
-    this._v2p.set(virtual, phys);
-  }
-  setVirtual(virtual, phys) {
-    this.setPhysical(phys, virtual);
-  }
-  getPhysical(phys) {
-    return this._p2v.get(phys);
-  }
-  getVirtual(virtual) {
-    return this._v2p.get(virtual);
-  }
-  // physical -> virtual mapping (object form)
-  get_physical_bits() {
-    const out = {};
-    for (const [k, v] of this._p2v.entries()) out[k] = v;
-    return out;
-  }
-  get_virtual_bits() {
-    const out = {};
-    for (const [k, v] of this._v2p.entries()) out[k] = v;
-    return out;
-  }
-  get_physical_bits_list() {
-    return Array.from(this._p2v.keys()).sort((a, b) => a - b);
-  }
-  add(phys, virtual) {
-    this.setPhysical(phys, virtual);
-  }
-  swap(phys1, phys2) {
-    const v1 = this._p2v.get(phys1);
-    const v2 = this._p2v.get(phys2);
-    this.setPhysical(phys1, v2);
-    this.setPhysical(phys2, v1);
-  }
-  combine(other) {
-    const result = new _Layout();
-    for (const [p, v] of this._p2v.entries()) result.setPhysical(p, v);
-    for (const [p, v] of other._p2v.entries()) result.setPhysical(p, v);
-    return result;
-  }
-  copy() {
-    const result = new _Layout();
-    for (const [p, v] of this._p2v.entries()) result.setPhysical(p, v);
-    return result;
-  }
-  size() {
-    return this._p2v.size;
-  }
-  toDict() {
-    return this.get_physical_bits();
-  }
-  toString() {
-    const pairs = [];
-    for (const [p, v] of this._p2v.entries()) pairs.push(`${p}: ${v}`);
-    return `Layout({${pairs.join(", ")}})`;
-  }
-};
-var CouplingMap = class _CouplingMap {
-  constructor(connections = null, numQubits = null) {
-    this._edges = [];
-    this._graph = /* @__PURE__ */ new Map();
-    this._numQubits = numQubits;
-    if (connections) {
-      if (typeof connections === "string") {
-        const parts = connections.split(",");
-        for (const part of parts) {
-          const [a, b] = part.trim().split("-").map((s) => parseInt(s.trim(), 10));
-          this.addEdge(a, b);
-        }
-      } else if (Array.isArray(connections)) {
-        for (const [a, b] of connections) this.addEdge(a, b);
-      } else if (connections instanceof Map) {
-        for (const [k, neighbors] of connections.entries()) {
-          for (const n of neighbors) this.addEdge(k, n);
-        }
-      } else {
-        throw new TypeError("CouplingMap: invalid connections argument");
-      }
-    }
-  }
-  static fromLine(numQubits) {
-    const c = new _CouplingMap(null, numQubits);
-    for (let i = 0; i + 1 < numQubits; i++) {
-      c.addEdge(i, i + 1);
-      c.addEdge(i + 1, i);
-    }
-    return c;
-  }
-  static fromRing(numQubits) {
-    const c = new _CouplingMap(null, numQubits);
-    for (let i = 0; i < numQubits; i++) {
-      c.addEdge(i, (i + 1) % numQubits);
-      c.addEdge((i + 1) % numQubits, i);
-    }
-    return c;
-  }
-  static fromGrid(rows, cols) {
-    const n = rows * cols;
-    const c = new _CouplingMap(null, n);
-    for (let r4 = 0; r4 < rows; r4++) {
-      for (let col = 0; col < cols; col++) {
-        const i = r4 * cols + col;
-        if (col + 1 < cols) {
-          c.addEdge(i, i + 1);
-          c.addEdge(i + 1, i);
-        }
-        if (r4 + 1 < rows) {
-          c.addEdge(i, i + cols);
-          c.addEdge(i + cols, i);
-        }
-      }
-    }
-    return c;
-  }
-  static fullyConnected(numQubits) {
-    const c = new _CouplingMap(null, numQubits);
-    for (let i = 0; i < numQubits; i++) {
-      for (let j = 0; j < numQubits; j++) {
-        if (i !== j) c.addEdge(i, j);
-      }
-    }
-    return c;
-  }
-  addEdge(a, b) {
-    this._edges.push([a, b]);
-    if (!this._graph.has(a)) this._graph.set(a, /* @__PURE__ */ new Set());
-    if (!this._graph.has(b)) this._graph.set(b, /* @__PURE__ */ new Set());
-    this._graph.get(a).add(b);
-    if (this._numQubits == null) {
-      this._numQubits = Math.max(a, b) + 1;
-    } else {
-      this._numQubits = Math.max(this._numQubits, a + 1, b + 1);
-    }
-  }
-  get edges() {
-    return this._edges.slice();
-  }
-  get size() {
-    return this._numQubits;
-  }
-  get numQubits() {
-    return this._numQubits;
-  }
-  neighbors(node) {
-    return Array.from(this._graph.get(node) || []);
-  }
-  hasEdge(a, b) {
-    return this._graph.has(a) && this._graph.get(a).has(b);
-  }
-  is_connected() {
-    if (this._numQubits <= 1) return true;
-    const visited = /* @__PURE__ */ new Set([0]);
-    const queue = [0];
-    while (queue.length > 0) {
-      const n = queue.shift();
-      for (const m of this.neighbors(n)) {
-        if (!visited.has(m)) {
-          visited.add(m);
-          queue.push(m);
-        }
-      }
-    }
-    return visited.size === this._numQubits;
-  }
-  // BFS shortest path between two physical qubits.
-  shortestPath(a, b) {
-    if (a === b) return [a];
-    const visited = /* @__PURE__ */ new Set([a]);
-    const queue = [[a]];
-    while (queue.length > 0) {
-      const path = queue.shift();
-      const node = path[path.length - 1];
-      for (const next of this.neighbors(node)) {
-        if (visited.has(next)) continue;
-        if (next === b) return path.concat([next]);
-        visited.add(next);
-        queue.push(path.concat([next]));
-      }
-    }
-    return null;
-  }
-  distance(a, b) {
-    const path = this.shortestPath(a, b);
-    return path ? path.length - 1 : Infinity;
-  }
-  get_undirected_edges() {
-    const seen = /* @__PURE__ */ new Set();
-    const result = [];
-    for (const [a, b] of this._edges) {
-      const key = a < b ? `${a}-${b}` : `${b}-${a}`;
-      if (!seen.has(key)) {
-        seen.add(key);
-        result.push([Math.min(a, b), Math.max(a, b)]);
-      }
-    }
-    return result;
-  }
-  copy() {
-    const c = new _CouplingMap(null, this._numQubits);
-    for (const [a, b] of this._edges) c.addEdge(a, b);
-    return c;
-  }
-  toDict() {
-    const out = {};
-    for (const [k, neighbors] of this._graph.entries()) {
-      out[k] = Array.from(neighbors);
-    }
-    return out;
-  }
-};
-var AnalysisPass = class {
-  constructor() {
-    this.requires = [];
-    this.preserves = [];
-    this.analysisName = this.constructor.name;
-    this.propertySet = {};
-  }
-  run(dag) {
-    throw new Error("AnalysisPass.run not implemented");
-  }
-};
-var TransformationPass = class {
-  constructor() {
-    this.requires = [];
-    this.preserves = [];
-    this.transformation_name = this.constructor.name;
-  }
-  run(dag) {
-    throw new Error("TransformationPass.run not implemented");
-  }
-};
 
 // src/dagcircuit/dagcircuit.js
 var _nodeCounter = 0;
@@ -8330,6 +7970,353 @@ var DAGCircuit = class _DAGCircuit {
       node.qargs.slice(),
       node.cargs.slice()
     ));
+  }
+};
+
+// src/converters/converters.js
+function circuitToDag(circuit) {
+  const dag = new DAGCircuit();
+  dag.name = circuit.name;
+  dag.globalPhase = circuit.globalPhase;
+  dag.metadata = circuit.metadata;
+  for (const r4 of circuit.qregs) {
+    dag.addQreg(new QuantumRegister(r4.size, r4.name));
+  }
+  for (const r4 of circuit.cregs) {
+    dag.addCreg(new ClassicalRegister(r4.size, r4.name));
+  }
+  if (dag.qubits.length < circuit.qubits.length) {
+    const qr = new QuantumRegister(circuit.qubits.length - dag.qubits.length, "q");
+    dag.addQreg(qr);
+  }
+  if (dag.clbits.length < circuit.clbits.length) {
+    const cr = new ClassicalRegister(circuit.clbits.length - dag.clbits.length, "c");
+    dag.addCreg(cr);
+  }
+  const qubitMap = /* @__PURE__ */ new Map();
+  for (let i = 0; i < circuit.qubits.length; i++) {
+    qubitMap.set(circuit.qubits[i], dag.qubits[i]);
+  }
+  const clbitMap = /* @__PURE__ */ new Map();
+  for (let i = 0; i < circuit.clbits.length; i++) {
+    clbitMap.set(circuit.clbits[i], dag.clbits[i]);
+  }
+  for (const ci of circuit.data) {
+    const op = ci.operation.copy();
+    const qargs = ci.qubits.map((q) => qubitMap.get(q));
+    const cargs = ci.clbits.map((c) => clbitMap.get(c));
+    dag.applyOperation(op, qargs, cargs);
+  }
+  return dag;
+}
+function dagToCircuit(dag) {
+  const regs = [];
+  for (const [name, reg] of dag.qregs.entries()) {
+    regs.push(new QuantumRegister(reg.bits.length, name));
+  }
+  for (const [name, reg] of dag.cregs.entries()) {
+    regs.push(new ClassicalRegister(reg.bits.length, name));
+  }
+  const circuit = new QuantumCircuit(...regs);
+  circuit.name = dag.name;
+  circuit.globalPhase = dag.globalPhase;
+  circuit.metadata = dag.metadata;
+  const qubitMap = /* @__PURE__ */ new Map();
+  for (let i = 0; i < dag.qubits.length; i++) {
+    qubitMap.set(dag.qubits[i], circuit.qubits[i]);
+  }
+  const clbitMap = /* @__PURE__ */ new Map();
+  for (let i = 0; i < dag.clbits.length; i++) {
+    clbitMap.set(dag.clbits[i], circuit.clbits[i]);
+  }
+  for (const node of dag.topologicalOpNodes()) {
+    const op = node.op.copy();
+    const qargs = node.qargs.map((q) => qubitMap.get(q));
+    const cargs = node.cargs.map((c) => clbitMap.get(c));
+    circuit.append(op, qargs, cargs);
+  }
+  return circuit;
+}
+
+// src/transpiler/layout.js
+var Layout = class _Layout {
+  constructor(mapping = null) {
+    this._p2v = /* @__PURE__ */ new Map();
+    this._v2p = /* @__PURE__ */ new Map();
+    if (mapping) {
+      for (const [k, v] of Object.entries(mapping)) {
+        const phys = parseInt(k, 10);
+        if (!isNaN(phys)) {
+          this.setPhysical(phys, v);
+        } else {
+          this.setVirtual(k, parseInt(v, 10));
+        }
+      }
+    }
+  }
+  static trivial(numQubits) {
+    const layout = new _Layout();
+    for (let i = 0; i < numQubits; i++) {
+      layout.setPhysical(i, i);
+    }
+    return layout;
+  }
+  static from_dict(d) {
+    const layout = new _Layout();
+    for (const [k, v] of Object.entries(d)) {
+      layout.setPhysical(parseInt(k, 10), v);
+    }
+    return layout;
+  }
+  static generate_trivial(numQubits, qubits) {
+    return _Layout.trivial(numQubits);
+  }
+  static generate_from_integers(intList) {
+    const layout = new _Layout();
+    intList.forEach((v, p) => layout.setPhysical(p, v));
+    return layout;
+  }
+  setPhysical(phys, virtual) {
+    if (this._p2v.has(phys)) {
+      const oldVirt = this._p2v.get(phys);
+      this._v2p.delete(oldVirt);
+    }
+    if (this._v2p.has(virtual)) {
+      const oldPhys = this._v2p.get(virtual);
+      this._p2v.delete(oldPhys);
+    }
+    this._p2v.set(phys, virtual);
+    this._v2p.set(virtual, phys);
+  }
+  setVirtual(virtual, phys) {
+    this.setPhysical(phys, virtual);
+  }
+  getPhysical(phys) {
+    return this._p2v.get(phys);
+  }
+  getVirtual(virtual) {
+    return this._v2p.get(virtual);
+  }
+  // physical -> virtual mapping (object form)
+  get_physical_bits() {
+    const out = {};
+    for (const [k, v] of this._p2v.entries()) out[k] = v;
+    return out;
+  }
+  get_virtual_bits() {
+    const out = {};
+    for (const [k, v] of this._v2p.entries()) out[k] = v;
+    return out;
+  }
+  get_physical_bits_list() {
+    return Array.from(this._p2v.keys()).sort((a, b) => a - b);
+  }
+  add(phys, virtual) {
+    this.setPhysical(phys, virtual);
+  }
+  swap(phys1, phys2) {
+    const v1 = this._p2v.get(phys1);
+    const v2 = this._p2v.get(phys2);
+    this.setPhysical(phys1, v2);
+    this.setPhysical(phys2, v1);
+  }
+  combine(other) {
+    const result = new _Layout();
+    for (const [p, v] of this._p2v.entries()) result.setPhysical(p, v);
+    for (const [p, v] of other._p2v.entries()) result.setPhysical(p, v);
+    return result;
+  }
+  copy() {
+    const result = new _Layout();
+    for (const [p, v] of this._p2v.entries()) result.setPhysical(p, v);
+    return result;
+  }
+  size() {
+    return this._p2v.size;
+  }
+  toDict() {
+    return this.get_physical_bits();
+  }
+  toString() {
+    const pairs = [];
+    for (const [p, v] of this._p2v.entries()) pairs.push(`${p}: ${v}`);
+    return `Layout({${pairs.join(", ")}})`;
+  }
+};
+var CouplingMap = class _CouplingMap {
+  constructor(connections = null, numQubits = null) {
+    this._edges = [];
+    this._graph = /* @__PURE__ */ new Map();
+    this._numQubits = numQubits;
+    if (connections) {
+      if (typeof connections === "string") {
+        const parts = connections.split(",");
+        for (const part of parts) {
+          const [a, b] = part.trim().split("-").map((s) => parseInt(s.trim(), 10));
+          this.addEdge(a, b);
+        }
+      } else if (Array.isArray(connections)) {
+        for (const [a, b] of connections) this.addEdge(a, b);
+      } else if (connections instanceof Map) {
+        for (const [k, neighbors] of connections.entries()) {
+          for (const n of neighbors) this.addEdge(k, n);
+        }
+      } else {
+        throw new TypeError("CouplingMap: invalid connections argument");
+      }
+    }
+  }
+  static fromLine(numQubits) {
+    const c = new _CouplingMap(null, numQubits);
+    for (let i = 0; i + 1 < numQubits; i++) {
+      c.addEdge(i, i + 1);
+      c.addEdge(i + 1, i);
+    }
+    return c;
+  }
+  static fromRing(numQubits) {
+    const c = new _CouplingMap(null, numQubits);
+    for (let i = 0; i < numQubits; i++) {
+      c.addEdge(i, (i + 1) % numQubits);
+      c.addEdge((i + 1) % numQubits, i);
+    }
+    return c;
+  }
+  static fromGrid(rows, cols) {
+    const n = rows * cols;
+    const c = new _CouplingMap(null, n);
+    for (let r4 = 0; r4 < rows; r4++) {
+      for (let col = 0; col < cols; col++) {
+        const i = r4 * cols + col;
+        if (col + 1 < cols) {
+          c.addEdge(i, i + 1);
+          c.addEdge(i + 1, i);
+        }
+        if (r4 + 1 < rows) {
+          c.addEdge(i, i + cols);
+          c.addEdge(i + cols, i);
+        }
+      }
+    }
+    return c;
+  }
+  static fullyConnected(numQubits) {
+    const c = new _CouplingMap(null, numQubits);
+    for (let i = 0; i < numQubits; i++) {
+      for (let j = 0; j < numQubits; j++) {
+        if (i !== j) c.addEdge(i, j);
+      }
+    }
+    return c;
+  }
+  addEdge(a, b) {
+    this._edges.push([a, b]);
+    if (!this._graph.has(a)) this._graph.set(a, /* @__PURE__ */ new Set());
+    if (!this._graph.has(b)) this._graph.set(b, /* @__PURE__ */ new Set());
+    this._graph.get(a).add(b);
+    if (this._numQubits == null) {
+      this._numQubits = Math.max(a, b) + 1;
+    } else {
+      this._numQubits = Math.max(this._numQubits, a + 1, b + 1);
+    }
+  }
+  get edges() {
+    return this._edges.slice();
+  }
+  get size() {
+    return this._numQubits;
+  }
+  get numQubits() {
+    return this._numQubits;
+  }
+  neighbors(node) {
+    return Array.from(this._graph.get(node) || []);
+  }
+  // Undirected check (qiskit's CouplingMap is an undirected graph): an edge
+  // (a, b) satisfies hasEdge(a, b) and hasEdge(b, a).
+  hasEdge(a, b) {
+    return this._graph.has(a) && this._graph.get(a).has(b) || this._graph.has(b) && this._graph.get(b).has(a);
+  }
+  is_connected() {
+    if (this._numQubits <= 1) return true;
+    const visited = /* @__PURE__ */ new Set([0]);
+    const queue = [0];
+    while (queue.length > 0) {
+      const n = queue.shift();
+      for (const m of this.neighbors(n)) {
+        if (!visited.has(m)) {
+          visited.add(m);
+          queue.push(m);
+        }
+      }
+    }
+    return visited.size === this._numQubits;
+  }
+  // BFS shortest path between two physical qubits.
+  shortestPath(a, b) {
+    if (a === b) return [a];
+    const visited = /* @__PURE__ */ new Set([a]);
+    const queue = [[a]];
+    while (queue.length > 0) {
+      const path = queue.shift();
+      const node = path[path.length - 1];
+      for (const next of this.neighbors(node)) {
+        if (visited.has(next)) continue;
+        if (next === b) return path.concat([next]);
+        visited.add(next);
+        queue.push(path.concat([next]));
+      }
+    }
+    return null;
+  }
+  distance(a, b) {
+    const path = this.shortestPath(a, b);
+    return path ? path.length - 1 : Infinity;
+  }
+  get_undirected_edges() {
+    const seen = /* @__PURE__ */ new Set();
+    const result = [];
+    for (const [a, b] of this._edges) {
+      const key = a < b ? `${a}-${b}` : `${b}-${a}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        result.push([Math.min(a, b), Math.max(a, b)]);
+      }
+    }
+    return result;
+  }
+  copy() {
+    const c = new _CouplingMap(null, this._numQubits);
+    for (const [a, b] of this._edges) c.addEdge(a, b);
+    return c;
+  }
+  toDict() {
+    const out = {};
+    for (const [k, neighbors] of this._graph.entries()) {
+      out[k] = Array.from(neighbors);
+    }
+    return out;
+  }
+};
+var AnalysisPass = class {
+  constructor() {
+    this.requires = [];
+    this.preserves = [];
+    this.analysisName = this.constructor.name;
+    this.propertySet = {};
+  }
+  run(dag) {
+    throw new Error("AnalysisPass.run not implemented");
+  }
+};
+var TransformationPass = class {
+  constructor() {
+    this.requires = [];
+    this.preserves = [];
+    this.transformation_name = this.constructor.name;
+  }
+  run(dag) {
+    throw new Error("TransformationPass.run not implemented");
   }
 };
 
@@ -9160,6 +9147,526 @@ var DAGFixedPointPass = class extends AnalysisPass {
   }
 };
 
+// src/transpiler/transpiler.js
+var DEFAULT_BASIS = ["cx", "id", "rz", "sx", "x"];
+var DECOMP_RULES = {
+  "h": () => [
+    ["rz", [0], [Math.PI / 2]],
+    ["sx", [0], []],
+    ["rz", [0], [Math.PI / 2]]
+  ],
+  "y": () => [
+    ["sx", [0], []],
+    ["sx", [0], []],
+    ["rz", [0], [Math.PI]]
+  ],
+  "z": () => [["rz", [0], [Math.PI]]],
+  "s": () => [["rz", [0], [Math.PI / 2]]],
+  "sdg": () => [["rz", [0], [-Math.PI / 2]]],
+  "t": () => [["rz", [0], [Math.PI / 4]]],
+  "tdg": () => [["rz", [0], [-Math.PI / 4]]],
+  "sx": () => null,
+  "sxdg": () => [
+    ["sx", [0], []],
+    ["x", [0], []]
+  ],
+  "rx": (params) => [
+    ["h", [0], []],
+    ["rz", [0], [params[0]]],
+    ["h", [0], []]
+  ],
+  "ry": (params) => [
+    // RY(theta) = RZ(-pi/2) RX(theta) RZ(pi/2) = RZ(-pi/2) H RZ(theta) H RZ(pi/2)
+    // (up to global phase). Circuit order below is first-applied-first.
+    ["rz", [0], [-Math.PI / 2]],
+    ["h", [0], []],
+    ["rz", [0], [params[0]]],
+    ["h", [0], []],
+    ["rz", [0], [Math.PI / 2]]
+  ],
+  "p": (params) => [["rz", [0], [params[0]]]],
+  "u1": (params) => [["rz", [0], [params[0]]]],
+  "u2": (params) => [
+    // U2(phi, lambda) = e^{i(phi+lambda)/2} RZ(phi) RY(pi/2) RZ(lambda)
+    // (up to global phase). Circuit order: rz(lambda), ry(pi/2), rz(phi).
+    ["rz", [0], [params[1]]],
+    ["ry", [0], [Math.PI / 2]],
+    ["rz", [0], [params[0]]]
+  ],
+  "u3": (params) => [
+    // U3(theta, phi, lambda) = e^{i(phi+lambda)/2} RZ(phi) RY(theta) RZ(lambda)
+    // (up to global phase). Circuit order: rz(lambda), ry(theta), rz(phi).
+    ["rz", [0], [params[2]]],
+    ["ry", [0], [params[0]]],
+    ["rz", [0], [params[1]]]
+  ],
+  "u": (params) => [
+    ["rz", [0], [params[2]]],
+    ["ry", [0], [params[0]]],
+    ["rz", [0], [params[1]]]
+  ],
+  "cy": () => [
+    ["sdg", [1], []],
+    ["cx", [0, 1], []],
+    ["s", [1], []]
+  ],
+  "cz": () => [
+    ["h", [1], []],
+    ["cx", [0, 1], []],
+    ["h", [1], []]
+  ],
+  "ch": () => [
+    // CH = S(target) H(target) T(target) CX(control, target) TDG(target)
+    //      H(target) SDG(target)  (verified up to global phase).
+    ["s", [1], []],
+    ["h", [1], []],
+    ["t", [1], []],
+    ["cx", [0, 1], []],
+    ["tdg", [1], []],
+    ["h", [1], []],
+    ["sdg", [1], []]
+  ],
+  "swap": () => [
+    ["cx", [0, 1], []],
+    ["cx", [1, 0], []],
+    ["cx", [0, 1], []]
+  ],
+  "iswap": () => [
+    // iSWAP = S(0) S(1) H(0) CX(0,1) CX(1,0) H(1) (verified up to global phase).
+    ["s", [0], []],
+    ["s", [1], []],
+    ["h", [0], []],
+    ["cx", [0, 1], []],
+    ["cx", [1, 0], []],
+    ["h", [1], []]
+  ],
+  "ccx": () => [
+    ["h", [2], []],
+    ["cx", [1, 2], []],
+    ["tdg", [2], []],
+    ["cx", [0, 2], []],
+    ["t", [2], []],
+    ["cx", [1, 2], []],
+    ["tdg", [2], []],
+    ["cx", [0, 2], []],
+    ["t", [1], []],
+    ["t", [2], []],
+    ["cx", [0, 1], []],
+    ["h", [2], []],
+    ["t", [0], []],
+    ["tdg", [1], []],
+    ["cx", [0, 1], []]
+  ],
+  "cswap": () => [
+    ["cx", [2, 1], []],
+    ["ccx", [0, 1, 2], []],
+    ["cx", [2, 1], []]
+  ],
+  "crx": (params) => [
+    // CRX(theta) = RZ(pi/2) RY(theta/2) CX RY(-theta/2) CX RZ(-pi/2) on target
+    // (verified up to global phase).
+    ["rz", [1], [Math.PI / 2]],
+    ["ry", [1], [params[0] / 2]],
+    ["cx", [0, 1], []],
+    ["ry", [1], [-params[0] / 2]],
+    ["cx", [0, 1], []],
+    ["rz", [1], [-Math.PI / 2]]
+  ],
+  "cry": (params) => [
+    // CRY(theta) = RY(theta/2) CX RY(-theta/2) CX on target.
+    ["ry", [1], [params[0] / 2]],
+    ["cx", [0, 1], []],
+    ["ry", [1], [-params[0] / 2]],
+    ["cx", [0, 1], []]
+  ],
+  "crz": (params) => [
+    // CRZ(theta) = RZ(theta/2) CX RZ(-theta/2) CX on target.
+    ["rz", [1], [params[0] / 2]],
+    ["cx", [0, 1], []],
+    ["rz", [1], [-params[0] / 2]],
+    ["cx", [0, 1], []]
+  ],
+  "cp": (params) => [
+    // CP(theta) = RZ(theta/2) on control, CX, RZ(-theta/2) on target, CX, RZ(theta/2) on target.
+    ["rz", [0], [params[0] / 2]],
+    ["cx", [0, 1], []],
+    ["rz", [1], [-params[0] / 2]],
+    ["cx", [0, 1], []],
+    ["rz", [1], [params[0] / 2]]
+  ],
+  "rzz": (params) => [
+    ["cx", [0, 1], []],
+    ["rz", [1], [params[0]]],
+    ["cx", [0, 1], []]
+  ],
+  "rxx": (params) => [
+    ["h", [0], []],
+    ["h", [1], []],
+    ["cx", [0, 1], []],
+    ["rz", [1], [params[0]]],
+    ["cx", [0, 1], []],
+    ["h", [1], []],
+    ["h", [0], []]
+  ],
+  "ryy": (params) => [
+    // RYY(theta) = RX(-pi/2)^2 RZZ(theta) RX(pi/2)^2 up to global phase;
+    // RX(pi/2) = SX (up to phase), RX(-pi/2) = SXDG. Circuit order:
+    // sx on both qubits, cx, rz(theta) on target, cx, sxdg on both.
+    ["sx", [0], []],
+    ["sx", [1], []],
+    ["cx", [0, 1], []],
+    ["rz", [1], [params[0]]],
+    ["cx", [0, 1], []],
+    ["sxdg", [0], []],
+    ["sxdg", [1], []]
+  ]
+};
+var U_FAMILY_RULES = {
+  "rz": (params) => [
+    [["u", [0], [0, 0, params[0]]]],
+    [["u3", [0], [0, 0, params[0]]]],
+    [["p", [0], [params[0]]]],
+    [["u1", [0], [params[0]]]]
+  ],
+  "x": (params) => [
+    [["u", [0], [Math.PI, 0, Math.PI]]],
+    [["u3", [0], [Math.PI, 0, Math.PI]]]
+  ],
+  "sx": (params) => [
+    [["u", [0], [Math.PI / 2, -Math.PI / 2, Math.PI / 2]]],
+    [["u3", [0], [Math.PI / 2, -Math.PI / 2, Math.PI / 2]]]
+  ],
+  "id": (params) => [
+    [["u", [0], [0, 0, 0]]],
+    [["u3", [0], [0, 0, 0]]]
+  ]
+};
+function decomposeGate(gateName, params, basis, seen = null) {
+  basis = basis || DEFAULT_BASIS;
+  if (basis.indexOf(gateName) !== -1) {
+    return [[gateName, [0], params]];
+  }
+  seen = seen || /* @__PURE__ */ new Set();
+  if (seen.has(gateName)) return null;
+  const nextSeen = new Set(seen);
+  nextSeen.add(gateName);
+  const candidates = [];
+  if (DECOMP_RULES[gateName]) candidates.push(DECOMP_RULES[gateName]);
+  if (U_FAMILY_RULES[gateName]) {
+    for (const cand of U_FAMILY_RULES[gateName](params || [])) {
+      candidates.push(() => cand);
+    }
+  }
+  for (const rule of candidates) {
+    const expansion = rule(params || []);
+    if (expansion == null) continue;
+    const result = [];
+    let ok = true;
+    for (const [name, qubits, p] of expansion) {
+      if (basis.indexOf(name) !== -1) {
+        result.push([name, qubits, p]);
+      } else {
+        const sub = decomposeGate(name, p, basis, nextSeen);
+        if (!sub) {
+          ok = false;
+          break;
+        }
+        for (const [subName, subQubits, subP] of sub) {
+          const mappedQubits = subQubits.map((qi) => qubits[qi]);
+          result.push([subName, mappedQubits, subP]);
+        }
+      }
+    }
+    if (ok && result.length) return result;
+  }
+  return null;
+}
+function _normalizeOptions(options = {}) {
+  const pick = (camel, snake, fallback = void 0) => {
+    if (options[camel] !== void 0) return options[camel];
+    if (options[snake] !== void 0) return options[snake];
+    return fallback;
+  };
+  return {
+    basisGates: pick("basisGates", "basis_gates", DEFAULT_BASIS),
+    optimizationLevel: pick("optimizationLevel", "optimization_level", 1),
+    couplingMap: pick("couplingMap", "coupling_map", null),
+    layout: pick("layout", "layout_method", null),
+    routingMethod: pick("routingMethod", "routing_method", "basic"),
+    initialLayout: pick("initialLayout", "initial_layout", null),
+    seed: pick("seed", "seed", null)
+  };
+}
+function transpile(circuits2, options = {}) {
+  const opts = _normalizeOptions(options);
+  const single = !Array.isArray(circuits2) || circuits2 instanceof QuantumCircuit;
+  const list = single ? [circuits2] : circuits2;
+  const transpiled = list.map((c) => _transpileOne(c, opts));
+  return single ? transpiled[0] : transpiled;
+}
+function _runLayoutAndRouting(circuit, opts) {
+  const couplingMap = opts.couplingMap;
+  const size = Math.max(couplingMap.size, circuit.numQubits);
+  let working = circuit;
+  if (circuit.numQubits < size) {
+    working = circuit.copy();
+    const extra = new QuantumRegister(size - circuit.numQubits, "ancilla");
+    working.addRegister(extra);
+  }
+  let dag = circuitToDag(working);
+  const layoutName = (opts.layout || (size > circuit.numQubits ? "dense" : "trivial")).toLowerCase();
+  let layoutPass;
+  if (layoutName === "sabre") layoutPass = new SabreLayout2(couplingMap, opts.seed);
+  else if (layoutName === "dense") layoutPass = new DenseLayout(couplingMap);
+  else layoutPass = new TrivialLayout(couplingMap);
+  layoutPass.run(dag);
+  const routing = (opts.routingMethod || "basic").toLowerCase();
+  let routePass;
+  if (routing === "sabre") routePass = new SabreSwap2(couplingMap, opts.seed);
+  else if (routing === "lookahead") routePass = new LookaheadSwap(couplingMap);
+  else if (routing === "stochastic") routePass = new StochasticSwap(couplingMap, opts.seed);
+  else routePass = new BasicSwap(couplingMap);
+  const routedResult = routePass.run(dag);
+  if (routedResult && routedResult.data) return routedResult;
+  return dagToCircuit(routedResult);
+}
+function _transpileOne(circuit, opts) {
+  const basis = opts.basisGates;
+  const optLevel = opts.optimizationLevel;
+  let routed = circuit;
+  if (opts.couplingMap) {
+    routed = _runLayoutAndRouting(circuit, opts);
+  }
+  const out = new QuantumCircuit();
+  const qubitMap = /* @__PURE__ */ new Map();
+  const clbitMap = /* @__PURE__ */ new Map();
+  if (routed.qregs.length === 0) {
+    const newReg = new QuantumRegister(routed.numQubits, "q");
+    out.addRegister(newReg);
+    for (let i = 0; i < routed.numQubits; i++) qubitMap.set(routed.qubits[i], newReg._bits[i]);
+  } else {
+    for (const r4 of routed.qregs) {
+      const newReg = new QuantumRegister(r4.size, r4.name);
+      out.addRegister(newReg);
+      for (let i = 0; i < r4.size; i++) qubitMap.set(r4._bits[i], newReg._bits[i]);
+    }
+  }
+  if (routed.cregs.length > 0) {
+    for (const r4 of routed.cregs) {
+      const newReg = new ClassicalRegister(r4.size, r4.name);
+      out.addRegister(newReg);
+      for (let i = 0; i < r4.size; i++) clbitMap.set(r4._bits[i], newReg._bits[i]);
+    }
+  } else if (routed.numClbits > 0) {
+    const newReg = new ClassicalRegister(routed.numClbits, "c");
+    out.addRegister(newReg);
+    for (let i = 0; i < routed.numClbits; i++) clbitMap.set(routed.clbits[i], newReg._bits[i]);
+  }
+  out.name = circuit.name + "_transpiled";
+  out.globalPhase = routed.globalPhase;
+  const remapQubits = (qs) => qs.map((q) => qubitMap.get(q) || q);
+  const remapClbits = (cs) => cs.map((c) => clbitMap.get(c) || c);
+  for (const ci of routed.data) {
+    const opName = ci.operation.name;
+    const newQubits = remapQubits(ci.qubits);
+    const newClbits = remapClbits(ci.clbits);
+    if (opName === "barrier") {
+      out.barrier(newQubits);
+      continue;
+    }
+    if (opName === "measure") {
+      out.append(ci.operation.copy(), newQubits, newClbits);
+      continue;
+    }
+    if (opName === "reset") {
+      out.append(ci.operation.copy(), newQubits);
+      continue;
+    }
+    if (opName === "delay") {
+      out.append(ci.operation.copy(), newQubits);
+      continue;
+    }
+    if (opName === "if_else" || opName === "whileLoop") {
+      out.data.push(new CircuitInstruction(ci.operation.copy(), [], []));
+      continue;
+    }
+    const params = ci.operation.params || [];
+    if (basis.indexOf(opName) !== -1) {
+      out.append(ci.operation.copy(), newQubits);
+      continue;
+    }
+    const expansion = decomposeGate(opName, params, basis);
+    if (!expansion) {
+      out.append(ci.operation.copy(), newQubits);
+      continue;
+    }
+    for (const [name, qubitOffsets, p] of expansion) {
+      const mappedQubits = qubitOffsets.map((qi) => newQubits[qi]);
+      const gate = _makeBasicGate(name, p);
+      out.append(gate, mappedQubits);
+    }
+  }
+  if (optLevel >= 1) _removeAdjacentInverseGates(out);
+  if (optLevel >= 2) _commuteCZ(out);
+  return out;
+}
+function _makeBasicGate(name, params) {
+  params = params || [];
+  if (standard_gates_exports) {
+    const factories = {
+      "h": makeHGate,
+      "x": makeXGate,
+      "y": makeYGate,
+      "z": makeZGate,
+      "s": makeSGate,
+      "sdg": makeSdgGate,
+      "t": makeTGate,
+      "tdg": makeTdgGate,
+      "sx": makeSxGate,
+      "sxdg": makeSxdgGate,
+      "id": makeIGate,
+      "cx": makeCXGate,
+      "cy": makeCYGate,
+      "cz": makeCZGate,
+      "ch": makeCHGate,
+      "csx": makeCSXGate,
+      "swap": makeSwapGate,
+      "iswap": makeISwapGate,
+      "dcx": makeDCXGate,
+      "ccx": makeCCXGate,
+      "cswap": makeCSwapGate
+    };
+    const factory = factories[name];
+    if (factory) return factory();
+  }
+  if (generalized_gates_exports) {
+    const paramFactories = {
+      "rx": makeRXGate,
+      "ry": makeRYGate,
+      "rz": makeRZGate,
+      "p": makePGate,
+      "u1": makeU1Gate,
+      "u2": makeU2Gate,
+      "u3": makeU3Gate,
+      "u": makeUGate,
+      "rxx": makeRXXGate,
+      "ryy": makeRYYGate,
+      "rzz": makeRZZGate,
+      "rzx": makeRZXGate
+    };
+    const factory = paramFactories[name];
+    if (factory) return factory.apply(null, params);
+  }
+  if (generalized_gates_exports) {
+    const controlledBases = {
+      "cp": makePGate,
+      "crx": makeRXGate,
+      "cry": makeRYGate,
+      "crz": makeRZGate,
+      "cu1": makeU1Gate,
+      "cu3": makeU3Gate,
+      "cu": makeUGate
+    };
+    const baseFactory = controlledBases[name];
+    if (baseFactory) {
+      const base = baseFactory.apply(null, params);
+      const cg = new ControlledGate(base, 1);
+      cg.name = name;
+      return cg;
+    }
+  }
+  const numQubits = name === "cx" || name === "cy" || name === "cz" || name === "ch" || name === "swap" || name === "iswap" || name === "cp" || name === "crx" || name === "cry" || name === "crz" || name === "rxx" || name === "ryy" || name === "rzz" || name === "rzx" || name === "csx" || name === "cu" || name === "cu1" || name === "cu3" || name === "dcx" ? 2 : name === "ccx" || name === "cswap" ? 3 : 1;
+  return new Gate(name, numQubits, params);
+}
+function _removeAdjacentInverseGates(circuit) {
+  const newData = [];
+  for (const ci of circuit.data) {
+    if (newData.length === 0) {
+      newData.push(ci);
+      continue;
+    }
+    const prev = newData[newData.length - 1];
+    if (prev.qubits.length === ci.qubits.length && prev.qubits.every((q, i) => q === ci.qubits[i]) && prev.operation.name === ci.operation.name + "_dg") {
+      newData.pop();
+      continue;
+    }
+    if (prev.qubits.length === ci.qubits.length && prev.qubits.every((q, i) => q === ci.qubits[i]) && ci.operation.name === prev.operation.name + "_dg") {
+      newData.pop();
+      continue;
+    }
+    const selfInverse = ["h", "x", "y", "z", "cx", "cz", "swap"];
+    if (selfInverse.indexOf(prev.operation.name) !== -1 && prev.operation.name === ci.operation.name && prev.qubits.length === ci.qubits.length && prev.qubits.every((q, i) => q === ci.qubits[i])) {
+      newData.pop();
+      continue;
+    }
+    newData.push(ci);
+  }
+  circuit.data = newData;
+}
+function _commuteCZ(circuit) {
+  const newData = [];
+  const pendingCZ = [];
+  for (const ci of circuit.data) {
+    if (ci.operation.name === "cz") {
+      pendingCZ.push(ci);
+      continue;
+    }
+    const opName = ci.operation.name;
+    const commutesWithCZ = ["z", "s", "sdg", "t", "tdg", "rz", "u1", "p", "id", "measure", "reset", "barrier"];
+    if (commutesWithCZ.includes(opName) && pendingCZ.length > 0) {
+      newData.push(ci);
+      for (const cz of pendingCZ) {
+        if (cz.qubits.includes(ci.qubits[0])) {
+          newData.push(cz);
+        } else {
+          newData.push(cz);
+        }
+      }
+      pendingCZ.length = 0;
+    } else {
+      for (const cz of pendingCZ) newData.push(cz);
+      pendingCZ.length = 0;
+      newData.push(ci);
+    }
+  }
+  for (const cz of pendingCZ) newData.push(cz);
+  circuit.data = newData;
+  return circuit;
+}
+var PassManager = class {
+  constructor() {
+    this.passes = [];
+  }
+  append(pass) {
+    this.passes.push(pass);
+  }
+  run(circuitOrDag) {
+    let c = circuitOrDag;
+    for (const pass of this.passes) {
+      if (typeof pass === "function") {
+        c = pass(c);
+      } else if (pass && typeof pass.run === "function") {
+        c = pass.run(c);
+      }
+    }
+    return c;
+  }
+};
+var PassManagerConfig = class {
+  constructor(kwargs) {
+    this.basisGates = kwargs.basisGates || DEFAULT_BASIS;
+    this.optimization_level = kwargs.optimization_level || 0;
+    this.initial_layout = kwargs.initial_layout || null;
+    this.routing_method = kwargs.routing_method || "basic";
+  }
+};
+function presetPassManager(optimizationLevel = 1, backend = null, basisGates = null) {
+  const pm = new PassManager();
+  const basis = basisGates || backend && backend.basisGates || DEFAULT_BASIS;
+  pm.append((c) => transpile(c, { basisGates: basis, optimization_level: optimizationLevel }));
+  return pm;
+}
+
 // src/transpiler/extra_passes.js
 var Decompose = class extends TransformationPass {
   constructor(gatesToDecompose = null) {
@@ -9945,71 +10452,6 @@ function templateOptimization(dag) {
     }
   }
   return dag;
-}
-
-// src/converters/converters.js
-function circuitToDag(circuit) {
-  const dag = new DAGCircuit();
-  dag.name = circuit.name;
-  dag.globalPhase = circuit.globalPhase;
-  dag.metadata = circuit.metadata;
-  for (const r4 of circuit.qregs) {
-    dag.addQreg(new QuantumRegister(r4.size, r4.name));
-  }
-  for (const r4 of circuit.cregs) {
-    dag.addCreg(new ClassicalRegister(r4.size, r4.name));
-  }
-  if (dag.qubits.length < circuit.qubits.length) {
-    const qr = new QuantumRegister(circuit.qubits.length - dag.qubits.length, "q");
-    dag.addQreg(qr);
-  }
-  if (dag.clbits.length < circuit.clbits.length) {
-    const cr = new ClassicalRegister(circuit.clbits.length - dag.clbits.length, "c");
-    dag.addCreg(cr);
-  }
-  const qubitMap = /* @__PURE__ */ new Map();
-  for (let i = 0; i < circuit.qubits.length; i++) {
-    qubitMap.set(circuit.qubits[i], dag.qubits[i]);
-  }
-  const clbitMap = /* @__PURE__ */ new Map();
-  for (let i = 0; i < circuit.clbits.length; i++) {
-    clbitMap.set(circuit.clbits[i], dag.clbits[i]);
-  }
-  for (const ci of circuit.data) {
-    const op = ci.operation.copy();
-    const qargs = ci.qubits.map((q) => qubitMap.get(q));
-    const cargs = ci.clbits.map((c) => clbitMap.get(c));
-    dag.applyOperation(op, qargs, cargs);
-  }
-  return dag;
-}
-function dagToCircuit(dag) {
-  const regs = [];
-  for (const [name, reg] of dag.qregs.entries()) {
-    regs.push(new QuantumRegister(reg.bits.length, name));
-  }
-  for (const [name, reg] of dag.cregs.entries()) {
-    regs.push(new ClassicalRegister(reg.bits.length, name));
-  }
-  const circuit = new QuantumCircuit(...regs);
-  circuit.name = dag.name;
-  circuit.globalPhase = dag.globalPhase;
-  circuit.metadata = dag.metadata;
-  const qubitMap = /* @__PURE__ */ new Map();
-  for (let i = 0; i < dag.qubits.length; i++) {
-    qubitMap.set(dag.qubits[i], circuit.qubits[i]);
-  }
-  const clbitMap = /* @__PURE__ */ new Map();
-  for (let i = 0; i < dag.clbits.length; i++) {
-    clbitMap.set(dag.clbits[i], circuit.clbits[i]);
-  }
-  for (const node of dag.topologicalOpNodes()) {
-    const op = node.op.copy();
-    const qargs = node.qargs.map((q) => qubitMap.get(q));
-    const cargs = node.cargs.map((c) => clbitMap.get(c));
-    circuit.append(op, qargs, cargs);
-  }
-  return circuit;
 }
 
 // src/qasm/qasm_parser.js
@@ -10946,7 +11388,7 @@ function tokenize3(source) {
 var QASM3Parser = class {
   constructor(source) {
     this.source = source;
-    this.tokens = tokenize3(source);
+    this.tokens = source ? tokenize3(source) : [];
     this.pos = 0;
     this.circuit = null;
     this.qregs = /* @__PURE__ */ new Map();
@@ -10972,7 +11414,14 @@ var QASM3Parser = class {
     if (this.tokens[this.pos].type === type) return this.tokens[this.pos++];
     return null;
   }
-  parse() {
+  parse(source = null) {
+    if (source && source !== this.source) {
+      this.source = source;
+      this.tokens = tokenize3(source);
+      this.pos = 0;
+    } else if (!this.tokens.length && this.source) {
+      this.tokens = tokenize3(this.source);
+    }
     const versionTok = this.expect("KEYWORD");
     if (versionTok.value !== "OPENQASM") {
       throw new Error(`Expected OPENQASM, got ${versionTok.value}`);
@@ -11907,6 +12356,17 @@ var PrimitivePubResult = class {
     this.data = data;
     this.metadata = metadata;
   }
+  // Qiskit-style convenience views. For estimator PUBs, `data` holds an
+  // EstimatorResultV2 (evs/stds); for sampler PUBs, { counts, shots }.
+  get evs() {
+    return this.data && this.data.evs !== void 0 ? this.data.evs : void 0;
+  }
+  get stds() {
+    return this.data && this.data.stds !== void 0 ? this.data.stds : void 0;
+  }
+  get counts() {
+    return this.data && this.data.counts !== void 0 ? this.data.counts : void 0;
+  }
 };
 var EstimatorV2 = class extends BaseEstimator {
   constructor(options = {}) {
@@ -11920,7 +12380,16 @@ var EstimatorV2 = class extends BaseEstimator {
     const shots = options.defaultShots || this.defaultShots;
     const results = [];
     for (const pub of pubs) {
-      const [circuit, observables, parameterValues] = pub;
+      let circuit, observables, parameterValues;
+      if (Array.isArray(pub)) {
+        [circuit, observables, parameterValues] = pub;
+      } else if (pub && typeof pub === "object") {
+        circuit = pub.circuit;
+        observables = pub.observables;
+        parameterValues = pub.parameterValues !== void 0 ? pub.parameterValues : pub.parameter_values;
+      } else {
+        throw new TypeError("EstimatorV2: each PUB must be a [circuit, observables, parameter_values] tuple or an object");
+      }
       let boundCircuit = circuit;
       if (parameterValues) {
         boundCircuit = circuit.bindParameters(parameterValues);
@@ -11940,7 +12409,7 @@ var EstimatorV2 = class extends BaseEstimator {
         evs.push(ev);
         stds.push(0);
       }
-      results.push(new EstimatorResultV2(evs, stds, { shots: 0 }));
+      results.push(new PrimitivePubResult(new EstimatorResultV2(evs, stds, { shots: 0 }), { shots: 0 }));
     }
     return new PrimitiveResultV2(results);
   }
@@ -11955,12 +12424,21 @@ var SamplerV2 = class extends BaseSampler {
     const defaultShots = options.defaultShots || this.defaultShots;
     const results = [];
     for (const pub of pubs) {
-      const [circuit, parameterValues, shots] = pub;
+      let circuit, parameterValues, pubShots;
+      if (Array.isArray(pub)) {
+        [circuit, parameterValues, pubShots] = pub;
+      } else if (pub && typeof pub === "object") {
+        circuit = pub.circuit;
+        parameterValues = pub.parameterValues !== void 0 ? pub.parameterValues : pub.parameter_values;
+        pubShots = pub.shots;
+      } else {
+        throw new TypeError("SamplerV2: each PUB must be a [circuit, parameter_values, shots] tuple or an object");
+      }
       let boundCircuit = circuit;
       if (parameterValues) {
         boundCircuit = circuit.bindParameters(parameterValues);
       }
-      const numShots = shots || defaultShots;
+      const numShots = pubShots || defaultShots;
       const hasMeasure = boundCircuit.data.some((ci) => ci.operation.name === "measure");
       let quasi;
       let measBits;
@@ -12368,11 +12846,15 @@ var OptimizerResult = class {
     this.history = kwargs.history || [];
   }
 };
+function _opt(options, camel, snake, fallback) {
+  const v = options[camel] !== void 0 ? options[camel] : options[snake] !== void 0 ? options[snake] : fallback;
+  return v;
+}
 var GradientDescent = class {
   constructor(options = {}) {
-    this.learningRate = options.learningRate || 0.01;
-    this.tolerance = options.tolerance || 1e-6;
-    this.maxIter = options.maxiter || 100;
+    this.learningRate = _opt(options, "learningRate", "learning_rate", 0.01);
+    this.tolerance = _opt(options, "tolerance", "tol", 1e-6);
+    this.maxIter = _opt(options, "maxIter", "maxiter", 100);
   }
   minimize(objectiveFn, x0, gradientFn = null) {
     let x = x0.slice();
@@ -12425,13 +12907,13 @@ var GradientDescent = class {
 };
 var SPSA = class {
   constructor(options = {}) {
-    this.maxiter = options.maxiter || 100;
-    this.learningRate = options.learningRate || null;
-    this.perturbation = options.perturbation || null;
-    this.tolerance = options.tolerance || 1e-6;
+    this.maxiter = _opt(options, "maxIter", "maxiter", 100);
+    this.learningRate = _opt(options, "learningRate", "learning_rate", null);
+    this.perturbation = _opt(options, "perturbation", "perturbation", null);
+    this.tolerance = _opt(options, "tolerance", "tol", 1e-6);
     this.seed = options.seed != null ? options.seed : null;
-    this.trustRegion = options.trustRegion || false;
-    this.maxEvalsGrouped = options.maxEvalsGrouped || 1;
+    this.trustRegion = _opt(options, "trustRegion", "trust_region", false);
+    this.maxEvalsGrouped = _opt(options, "maxEvalsGrouped", "max_evals_grouped", 1);
   }
   _makeRng() {
     if (this.seed == null) return Math.random;
@@ -12493,10 +12975,10 @@ var SPSA = class {
 };
 var COBYLA = class {
   constructor(options = {}) {
-    this.maxiter = options.maxiter || 100;
-    this.tolerance = options.tol || 1e-4;
-    this.rhobeg = options.rhobeg || 1;
-    this.rhoend = options.rhoend || this.tolerance;
+    this.maxiter = _opt(options, "maxIter", "maxiter", 100);
+    this.tolerance = _opt(options, "tolerance", "tol", 1e-4);
+    this.rhobeg = _opt(options, "rhobeg", "rhobeg", 1);
+    this.rhoend = _opt(options, "rhoend", "rhoend", this.tolerance);
     this.constraints = options.constraints || null;
   }
   minimize(objectiveFn, x0) {
@@ -12602,14 +13084,18 @@ var COBYLA = class {
 };
 
 // src/algorithms/optimizers_extra.js
+function _opt2(options, camel, snake, fallback) {
+  const v = options[camel] !== void 0 ? options[camel] : options[snake] !== void 0 ? options[snake] : fallback;
+  return v;
+}
 var Adam = class {
   constructor(options = {}) {
-    this.learningRate = options.learningRate || 1e-3;
+    this.learningRate = _opt2(options, "learningRate", "learning_rate", 1e-3);
     this.beta1 = options.beta1 || 0.9;
     this.beta2 = options.beta2 || 0.999;
     this.epsilon = options.epsilon || 1e-8;
-    this.maxIter = options.maxiter || 100;
-    this.tolerance = options.tolerance || 1e-6;
+    this.maxIter = _opt2(options, "maxIter", "maxiter", 100);
+    this.tolerance = _opt2(options, "tolerance", "tol", 1e-6);
   }
   minimize(objectiveFn, x0, gradientFn = null) {
     let x = x0.slice();
@@ -12673,8 +13159,8 @@ var Adam = class {
 };
 var LBFGSB = class {
   constructor(options = {}) {
-    this.maxIter = options.maxiter || 100;
-    this.tolerance = options.tolerance || 1e-6;
+    this.maxIter = _opt2(options, "maxIter", "maxiter", 100);
+    this.tolerance = _opt2(options, "tolerance", "tol", 1e-6);
     this.memorySize = options.memorySize || 10;
     this.bounds = options.bounds || null;
   }
@@ -12775,8 +13261,8 @@ var LBFGSB = class {
 };
 var SLSQP = class {
   constructor(options = {}) {
-    this.maxIter = options.maxiter || 100;
-    this.tolerance = options.tolerance || 1e-6;
+    this.maxIter = _opt2(options, "maxIter", "maxiter", 100);
+    this.tolerance = _opt2(options, "tolerance", "tol", 1e-6);
   }
   minimize(objectiveFn, x0, gradientFn = null) {
     let x = x0.slice();
@@ -12850,8 +13336,8 @@ var SLSQP = class {
 };
 var NFT = class {
   constructor(options = {}) {
-    this.maxIter = options.maxiter || 100;
-    this.tolerance = options.tolerance || 1e-6;
+    this.maxIter = _opt2(options, "maxIter", "maxiter", 100);
+    this.tolerance = _opt2(options, "tolerance", "tol", 1e-6);
   }
   minimize(objectiveFn, x0) {
     const n = x0.length;
@@ -12905,8 +13391,8 @@ var NFT = class {
 };
 var NelderMead = class {
   constructor(options = {}) {
-    this.maxIter = options.maxiter || 200;
-    this.tolerance = options.tolerance || 1e-6;
+    this.maxIter = _opt2(options, "maxIter", "maxiter", 200);
+    this.tolerance = _opt2(options, "tolerance", "tol", 1e-6);
     this.initialStep = options.initialStep || 1;
     this.alpha = 1;
     this.gamma = 2;
@@ -13342,10 +13828,24 @@ var AmplitudeEstimation = class {
   }
   // Estimate the amplitude of a good state.
   // statePreparation: circuit A that prepares the state with amplitude a.
-  // groverOperator: circuit Q = A (2|0><0| - I) A^dagger (2|psi_g><psi_g| - I).
+  // groverOperator: optional circuit Q = A S_0 A^dagger S_f. When omitted, a
+  // standard Grover operator is built assuming the textbook AE convention:
+  // the "good" outcomes are the states whose LAST qubit is |1> (i.e. the
+  // marked amplitude lives on the final qubit of A's register).
   // The amplitude a is estimated as sin^2(pi * y / 2^m) where y is the
   // measured value and m is the number of evaluation qubits.
   estimate(statePreparation, groverOperator = null) {
+    if (!statePreparation || !statePreparation.data) {
+      throw new TypeError("AmplitudeEstimation: statePreparation must be a QuantumCircuit");
+    }
+    if (groverOperator != null && !(groverOperator && groverOperator.data)) {
+      throw new TypeError(
+        "AmplitudeEstimation: groverOperator must be a QuantumCircuit (or omitted, in which case a standard Grover operator is built for the last-qubit marking convention)"
+      );
+    }
+    if (!groverOperator) {
+      groverOperator = this._buildGroverOperator(statePreparation);
+    }
     const evalQubits = this.num_eval_qubits;
     const stateQubits = statePreparation.numQubits;
     const totalQubits = evalQubits + stateQubits;
@@ -13414,6 +13914,40 @@ var AmplitudeEstimation = class {
         circuit.append(op.copy(), mappedQubits);
       }
     }
+  }
+  // Build the standard Grover operator Q = A S_0 A^dagger S_f for amplitude
+  // estimation, where the "good" states are those with the last qubit in
+  // |1> (S_f flips their phase) and S_0 = 2|0><0| - I flips the phase of
+  // every state except |0...0>.
+  //
+  // Sign convention matters here: AE measures Q's eigenphase, so S_0 and S_f
+  // must be the opposite-sign pair (2|0><0| - I together with I - 2|g><g|);
+  // using both variants with the same sign would rotate in the wrong
+  // direction. Both oracles are built as explicit diagonal gates to avoid
+  // X-sandwich sign pitfalls.
+  _buildGroverOperator(A) {
+    const n = A.numQubits;
+    const dim = 1 << n;
+    const Sf = new QuantumCircuit(n);
+    const sfDiag = [];
+    for (let i = 0; i < dim; i++) sfDiag.push((i >> n - 1 & 1) === 1 ? -1 : 1);
+    Sf.diagonal(sfDiag, Array.from({ length: n }, (_, q) => q));
+    const S0 = new QuantumCircuit(n);
+    const s0Diag = [];
+    for (let i = 0; i < dim; i++) s0Diag.push(i === 0 ? 1 : -1);
+    S0.diagonal(s0Diag, Array.from({ length: n }, (_, q) => q));
+    const Adag = A.copy();
+    Adag.data = Adag.data.slice().reverse().map((ci) => {
+      const op = ci.operation;
+      if (typeof op.inverse === "function") return new ci.constructor(op.inverse(), ci.qubits.slice(), ci.clbits.slice());
+      return ci;
+    });
+    const Q = new QuantumCircuit(n);
+    Q.compose(Sf, null, null, false, true);
+    Q.compose(Adag, null, null, false, true);
+    Q.compose(S0, null, null, false, true);
+    Q.compose(A, null, null, false, true);
+    return Q;
   }
 };
 
@@ -15127,7 +15661,7 @@ var arithmetic = arithmetic_exports;
 var circuits = circuits_exports;
 function execute(circuit, options = {}) {
   const shots = options.shots || 1024;
-  return _simulate(circuit, shots, options);
+  return simulate(circuit, shots, options);
 }
 export {
   ANDGate,

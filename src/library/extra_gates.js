@@ -48,8 +48,12 @@ export class UnitaryGate extends Gate {
   }
 }
 
-// DiagonalGate: a diagonal unitary U = diag(e^{i*diag[0]}, ..., e^{i*diag[d-1]}).
+// DiagonalGate: a diagonal unitary U = diag(d_0, ..., d_{d-1}) with unit
+// complex amplitudes d_i (qiskit convention).
 export class DiagonalGate extends Gate {
+  // qiskit convention: `diag` holds the complex diagonal amplitudes
+  // (|d_i| = 1). Each entry may be a number (real amplitude), a
+  // [re, im] pair, or a Complex object.
   constructor(diag) {
     const n = Math.log2(diag.length);
     if (!Number.isInteger(n)) {
@@ -59,10 +63,17 @@ export class DiagonalGate extends Gate {
     this._diag = diag.slice();
     this._matrixBuilder = (params) => {
       const d = (params && params.length ? params : this._diag);
-      const dim = 1 << n;
+      const dim = 1 << Math.log2(d.length);
       const m = ComplexMatrix.zeros(dim, dim);
       for (let i = 0; i < dim; i++) {
-        m.set(i, i, r(Math.cos(d[i]), Math.sin(d[i])));
+        const v = d[i];
+        if (v instanceof Complex) {
+          m.set(i, i, v);
+        } else if (Array.isArray(v) && v.length === 2) {
+          m.set(i, i, new Complex(v[0], v[1]));
+        } else {
+          m.set(i, i, new Complex(v, 0));
+        }
       }
       return m;
     };

@@ -15,10 +15,29 @@ export class Parameter {
 
   bind(values) {
     if (typeof values === "number") return values;
-    if (!(this.name in values)) {
-      throw new Error(`Missing value for parameter ${this.name}`);
+    // Accept dict values keyed by parameter name (string) or by the
+    // Parameter object itself (qiskit's assign_parameters convention).
+    if (values instanceof Parameter) {
+      return this.equals(values) ? values : this._missing();
     }
-    return Number(values[this.name]);
+    let v;
+    if (values instanceof Map) {
+      v = values.get(this) !== undefined ? values.get(this) : values.get(this.name);
+    } else if (!(this.name in values)) {
+      // Also allow lookup by Parameter object keys in a plain object.
+      if (typeof values === "object" && values[this] !== undefined) {
+        v = values[this];
+      } else {
+        return this._missing();
+      }
+    } else {
+      v = values[this.name];
+    }
+    return Number(v);
+  }
+
+  _missing() {
+    throw new Error(`Missing value for parameter ${this.name}`);
   }
 
   get parameters() {

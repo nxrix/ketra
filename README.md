@@ -79,7 +79,7 @@ oracle.cz(0, 1);
 const grover = new ketra.Grover();
 const result = grover.amplify(oracle, 1);
 console.log(result.measurement);
-``````
+```
 Output:
 ```js
 { "11": 1024 }

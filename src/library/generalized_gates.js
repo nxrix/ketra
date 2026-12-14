@@ -32,9 +32,11 @@ export function makeRYGate(theta) {
     const t = _val(params[0]);
     const ct = Math.cos(t / 2);
     const st = Math.sin(t / 2);
+    // RY(theta) = [[cos(theta/2), -sin(theta/2)], [sin(theta/2), cos(theta/2)]]
+    // (qiskit convention: RY(theta)|0> = cos(theta/2)|0> + sin(theta/2)|1>)
     return ComplexMatrix.fromRows([
-      [r(ct),   r(st)],
-      [r(-st),  r(ct)],
+      [r(ct),   r(-st)],
+      [r(st),   r(ct)],
     ]);
   };
   return g;

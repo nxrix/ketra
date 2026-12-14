@@ -154,10 +154,24 @@ export class AmplitudeEstimation {
 
   // Estimate the amplitude of a good state.
   // statePreparation: circuit A that prepares the state with amplitude a.
-  // groverOperator: circuit Q = A (2|0><0| - I) A^dagger (2|psi_g><psi_g| - I).
+  // groverOperator: optional circuit Q = A S_0 A^dagger S_f. When omitted, a
+  // standard Grover operator is built assuming the textbook AE convention:
+  // the "good" outcomes are the states whose LAST qubit is |1> (i.e. the
+  // marked amplitude lives on the final qubit of A's register).
   // The amplitude a is estimated as sin^2(pi * y / 2^m) where y is the
   // measured value and m is the number of evaluation qubits.
   estimate(statePreparation, groverOperator = null) {
+    if (!statePreparation || !statePreparation.data) {
+      throw new TypeError("AmplitudeEstimation: statePreparation must be a QuantumCircuit");
+    }
+    if (groverOperator != null && !(groverOperator && groverOperator.data)) {
+      throw new TypeError(
+        "AmplitudeEstimation: groverOperator must be a QuantumCircuit (or omitted, in which case a standard Grover operator is built for the last-qubit marking convention)"
+      );
+    }
+    if (!groverOperator) {
+      groverOperator = this._buildGroverOperator(statePreparation);
+    }
     const evalQubits = this.num_eval_qubits;
     const stateQubits = statePreparation.numQubits;
     const totalQubits = evalQubits + stateQubits;
@@ -241,5 +255,44 @@ export class AmplitudeEstimation {
         circuit.append(op.copy(), mappedQubits);
       }
     }
+  }
+
+  // Build the standard Grover operator Q = A S_0 A^dagger S_f for amplitude
+  // estimation, where the "good" states are those with the last qubit in
+  // |1> (S_f flips their phase) and S_0 = 2|0><0| - I flips the phase of
+  // every state except |0...0>.
+  //
+  // Sign convention matters here: AE measures Q's eigenphase, so S_0 and S_f
+  // must be the opposite-sign pair (2|0><0| - I together with I - 2|g><g|);
+  // using both variants with the same sign would rotate in the wrong
+  // direction. Both oracles are built as explicit diagonal gates to avoid
+  // X-sandwich sign pitfalls.
+  _buildGroverOperator(A) {
+    const n = A.numQubits;
+    const dim = 1 << n;
+    // S_f: phase flip on states whose last qubit (bit n-1) is |1>.
+    const Sf = new QuantumCircuit(n);
+    const sfDiag = [];
+    for (let i = 0; i < dim; i++) sfDiag.push(((i >> (n - 1)) & 1) === 1 ? -1 : 1);
+    Sf.diagonal(sfDiag, Array.from({ length: n }, (_, q) => q));
+    // S_0: 2|0><0| - I — phase flip on every state except |0...0>.
+    const S0 = new QuantumCircuit(n);
+    const s0Diag = [];
+    for (let i = 0; i < dim; i++) s0Diag.push(i === 0 ? 1 : -1);
+    S0.diagonal(s0Diag, Array.from({ length: n }, (_, q) => q));
+    // Adjoint of A: reverse gate order, invert each gate.
+    const Adag = A.copy();
+    Adag.data = Adag.data.slice().reverse().map(ci => {
+      const op = ci.operation;
+      if (typeof op.inverse === "function") return new (ci.constructor)(op.inverse(), ci.qubits.slice(), ci.clbits.slice());
+      return ci;
+    });
+    // Q = A . S_0 . A^dagger . S_f  (S_f applied first).
+    const Q = new QuantumCircuit(n);
+    Q.compose(Sf, null, null, false, true);
+    Q.compose(Adag, null, null, false, true);
+    Q.compose(S0, null, null, false, true);
+    Q.compose(A, null, null, false, true);
+    return Q;
   }
 }

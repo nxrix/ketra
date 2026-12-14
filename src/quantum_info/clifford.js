@@ -561,6 +561,12 @@ export class StabilizerState {
   constructor(clifford) {
     if (clifford instanceof Clifford) {
       this.clifford = clifford;
+    } else if (clifford instanceof StabilizerState) {
+      // qiskit allows copying from another StabilizerState
+      this.clifford = clifford.clifford.copy();
+    } else if (clifford && clifford.data && typeof clifford.toGate === "function") {
+      // qiskit allows building from a QuantumCircuit
+      this.clifford = Clifford.fromCircuit(clifford);
     } else {
       this.clifford = new Clifford(clifford);
     }

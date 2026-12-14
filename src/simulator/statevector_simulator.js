@@ -60,6 +60,32 @@ export class StatevectorSimulator {
   }
 
   _runOne(circuit, shots, options) {
+    // If every measurement appears after the last unitary gate (the common
+    // "measure at the end" pattern), evolve once and sample. Otherwise
+    // measurements collapse the state mid-circuit and each shot needs its
+    // own trajectory.
+    let lastUnitaryIdx = -1;
+    for (let i = 0; i < circuit.data.length; i++) {
+      const nm = circuit.data[i].operation.name;
+      if (nm !== "measure" && nm !== "reset" && nm !== "barrier" && nm !== "delay" &&
+          nm !== "if_else" && nm !== "whileLoop") {
+        lastUnitaryIdx = i;
+      }
+    }
+    let allMeasuresFinal = true;
+    for (let i = 0; i < circuit.data.length; i++) {
+      if (circuit.data[i].operation.name === "measure" && i < lastUnitaryIdx) {
+        allMeasuresFinal = false;
+        break;
+      }
+    }
+    return allMeasuresFinal
+      ? this._runFinalMeasures(circuit, shots, options)
+      : this._runMidCircuit(circuit, shots, options);
+  }
+
+  // Fast path: all measurements are at the end of the circuit.
+  _runFinalMeasures(circuit, shots, options) {
     const n = circuit.numQubits;
     const state = this.initial_statevector
       ? new ComplexVector(this.initial_statevector.data.slice())
@@ -136,6 +162,74 @@ export class StatevectorSimulator {
       time_taken: 0,
     };
   }
+
+  // Mid-circuit measurement path: per-shot trajectories with in-place
+  // collapse at each measure gate, so a measure followed by more gates
+  // behaves correctly (the state after the measure is the collapsed one).
+  _runMidCircuit(circuit, shots, options) {
+    const n = circuit.numQubits;
+    const counts = {};
+    const memory = new Array(shots);
+    let lastState = null;
+
+    for (let shot = 0; shot < shots; shot++) {
+      const state = ComplexVector.zeros(1 << n);
+      state.data[0] = Complex.ONE;
+      const measuredBits = new Array(circuit.numClbits).fill(0);
+
+      for (const ci of circuit.data) {
+        const op = ci.operation;
+        if (op.name === "barrier" || op.name === "delay") continue;
+        if (op.name === "measure") {
+          const qIdx = circuit._qubit_index.get(ci.qubits[0]);
+          const cIdx = circuit._clbit_index.get(ci.clbits[0]);
+          const prob1 = _probOfOne(state, qIdx);
+          if (randomUniform() < prob1) {
+            _projectToOne(state, qIdx, Math.sqrt(prob1));
+            measuredBits[cIdx] = 1;
+          } else {
+            _projectToZero(state, qIdx, Math.sqrt(1 - prob1));
+            measuredBits[cIdx] = 0;
+          }
+          continue;
+        }
+        if (op.name === "reset") {
+          const qIdx = circuit._qubit_index.get(ci.qubits[0]);
+          const prob0 = _probOfZero(state, qIdx);
+          if (randomUniform() < prob0) {
+            _projectToZero(state, qIdx, Math.sqrt(prob0));
+          } else {
+            _projectToOne(state, qIdx, Math.sqrt(1 - prob0));
+          }
+          continue;
+        }
+        if (op.name === "if_else" || op.name === "whileLoop") continue;
+        if (typeof op.toMatrix !== "function") {
+          throw new Error(`Cannot simulate ${op.name} (no matrix)`);
+        }
+        const gateMatrix = op.toMatrix();
+        const qubitIndices = ci.qubits.map(q => circuit._qubit_index.get(q));
+        _applyGateInPlace(state, gateMatrix, op.numQubits, qubitIndices);
+      }
+
+      const key = measuredBits.slice().reverse().join("");
+      counts[key] = (counts[key] || 0) + 1;
+      memory[shot] = key;
+      lastState = state;
+    }
+
+    return {
+      success: true,
+      shots,
+      data: {
+        statevector: lastState ? new ComplexVector(lastState.data.slice()) : null,
+        counts: new Counts(counts),
+        memory,
+      },
+      status: "DONE",
+      time_taken: 0,
+    };
+  }
 }
 
 function _probOfZero(state, qIdx) {
@@ -144,6 +238,10 @@ function _probOfZero(state, qIdx) {
     if (((i >> qIdx) & 1) === 0) p0 += state.data[i].abs2();
   }
   return p0;
+}
+
+function _probOfOne(state, qIdx) {
+  return 1 - _probOfZero(state, qIdx);
 }
 
 function _projectToZero(state, qIdx, norm) {

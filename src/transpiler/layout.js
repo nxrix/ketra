@@ -209,8 +209,11 @@ export class CouplingMap {
     return Array.from(this._graph.get(node) || []);
   }
 
+  // Undirected check (qiskit's CouplingMap is an undirected graph): an edge
+  // (a, b) satisfies hasEdge(a, b) and hasEdge(b, a).
   hasEdge(a, b) {
-    return this._graph.has(a) && this._graph.get(a).has(b);
+    return (this._graph.has(a) && this._graph.get(a).has(b)) ||
+           (this._graph.has(b) && this._graph.get(b).has(a));
   }
 
   is_connected() {

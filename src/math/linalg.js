@@ -473,9 +473,17 @@ export class ComplexMatrix {
     return out;
   }
 
-  // Eigenvalue decomposition for Hermitian matrices via Jacobi rotations.
-  // Returns { eigenvalues: number[], eigenvectors: ComplexMatrix } where
-  // eigenvectors columns are the eigenvectors.
+  // Eigenvalue decomposition for Hermitian matrices via cyclic Jacobi
+  // rotations. Returns { eigenvalues: number[], eigenvectors: ComplexMatrix }
+  // where the columns of eigenvectors are the eigenvectors, sorted by
+  // ascending eigenvalue (matching numpy.linalg.eigh).
+  //
+  // Each (p, q) rotation is a two-step unitary G = T * R:
+  //   1. T = diag(1, e^{-i*alpha}) at (p, q) folds the phase of A[p][q]
+  //      (alpha = arg(A[p][q])) so the element becomes real, and
+  //   2. R = [[c, s], [-s, c]] is the real Jacobi rotation that zeroes it,
+  //      with tan(2*theta) = 2*d / (A[q][q] - A[p][p]) and the smaller root
+  //      t = tan(theta) chosen for numerical stability.
   eigh() {
     if (!this.isHermitian(1e-9)) {
       throw new Error("eigh only supports Hermitian matrices");
@@ -483,52 +491,75 @@ export class ComplexMatrix {
     const n = this.rows;
     const A = this._clone();
     const V = ComplexMatrix.identity(n);
-    const maxSweeps = 100;
+    const maxSweeps = 60;
     for (let sweep = 0; sweep < maxSweeps; sweep++) {
+      // Convergence test: largest off-diagonal magnitude.
       let off = 0;
       for (let p = 0; p < n; p++) {
         for (let q = p + 1; q < n; q++) {
-          const apq = A.get(p, q);
-          off += apq.abs2();
+          const mag = A.get(p, q).abs();
+          if (mag > off) off = mag;
         }
       }
-      if (off < 1e-20) break;
+      if (off < 1e-13) break;
       for (let p = 0; p < n; p++) {
         for (let q = p + 1; q < n; q++) {
           const apq = A.get(p, q);
-          if (apq.abs() < 1e-15) continue;
+          const d = apq.abs();
+          if (d < 1e-15) continue;
           const app = A.get(p, p).re;
           const aqq = A.get(q, q).re;
-          const phi = Math.atan2(apq.im, apq.re);
-          const offdiag = Math.hypot(apq.re, apq.im);
-          const theta = Math.atan2(2 * offdiag, aqq - app) / 2;
-          const c = Math.cos(theta);
-          const s = Math.sin(theta);
-          const phase = new Complex(Math.cos(phi / 2), Math.sin(phi / 2));
+          const alpha = Math.atan2(apq.im, apq.re);
+          const cosA = Math.cos(alpha);
+          const sinA = Math.sin(alpha);
+          const tau = (aqq - app) / (2 * d);
+          const t = (tau >= 0 ? 1 : -1) / (Math.abs(tau) + Math.sqrt(1 + tau * tau));
+          const c = 1 / Math.sqrt(1 + t * t);
+          const s = t * c;
+          const eIA = new Complex(cosA, -sinA);  // e^{-i*alpha}
+          const eIAc = eIA.conjugate();           // e^{+i*alpha}
+          // Column update: B = A * G.
+          // B[i][p] = c*aip - e^{-i a} * s * aiq ;  B[i][q] = s*aip + e^{-i a} * c * aiq
           for (let i = 0; i < n; i++) {
             const aip = A.get(i, p);
             const aiq = A.get(i, q);
-            A.set(i, p, aip.scale(c).add(aiq.mul(phase.conjugate()).scale(s)));
-            A.set(i, q, aiq.scale(c).sub(aip.mul(phase).scale(s)));
+            A.set(i, p, aip.scale(c).sub(aiq.mul(eIA).scale(s)));
+            A.set(i, q, aiq.mul(eIA).scale(c).add(aip.scale(s)));
           }
+          // Row update: A = G^dagger * B.
+          // A'[p][j] = c*apj - e^{+i a} * s * aqj ;  A'[q][j] = s*apj + e^{+i a} * c * aqj
           for (let j = 0; j < n; j++) {
             const apj = A.get(p, j);
             const aqj = A.get(q, j);
-            A.set(p, j, apj.scale(c).add(aqj.mul(phase).scale(s)));
-            A.set(q, j, aqj.scale(c).sub(apj.mul(phase.conjugate()).scale(s)));
+            A.set(p, j, apj.scale(c).sub(aqj.mul(eIAc).scale(s)));
+            A.set(q, j, aqj.mul(eIAc).scale(c).add(apj.scale(s)));
           }
+          // Enforce exact zeros on the rotated elements (avoids rounding
+          // residue re-entering future rotations).
+          A.set(p, q, Complex.ZERO);
+          A.set(q, p, Complex.ZERO);
+          // Accumulate eigenvectors: V = V * G (same column update as above).
           for (let i = 0; i < n; i++) {
             const vip = V.get(i, p);
             const viq = V.get(i, q);
-            V.set(i, p, vip.scale(c).add(viq.mul(phase).scale(s)));
-            V.set(i, q, viq.scale(c).sub(vip.mul(phase.conjugate()).scale(s)));
+            V.set(i, p, vip.scale(c).sub(viq.mul(eIA).scale(s)));
+            V.set(i, q, viq.mul(eIA).scale(c).add(vip.scale(s)));
           }
         }
       }
     }
     const eigenvalues = new Array(n);
     for (let i = 0; i < n; i++) eigenvalues[i] = A.get(i, i).re;
-    return { eigenvalues, eigenvectors: V };
+    // Sort ascending and reorder the eigenvector columns to match.
+    const order = eigenvalues.map((v, i) => i).sort((a, b) => eigenvalues[a] - eigenvalues[b]);
+    const sortedValues = order.map(i => eigenvalues[i]);
+    const sortedVectors = ComplexMatrix.zeros(n, n);
+    for (let j = 0; j < n; j++) {
+      for (let i = 0; i < n; i++) {
+        sortedVectors.set(i, j, V.get(i, order[j]));
+      }
+    }
+    return { eigenvalues: sortedValues, eigenvectors: sortedVectors };
   }
 
   // Singular value decomposition for any matrix. Returns { U, S, Vh } where

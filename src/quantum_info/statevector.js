@@ -5,6 +5,7 @@
 
 import { Complex, ComplexVector, ComplexMatrix, kronVectors, sampleDistribution, PAULI } from "./../math/linalg.js";
 import { Operator } from "./operator.js";
+import { SparsePauliOp } from "./pauli.js";
 import { _registerStatevectorClass } from "./../core/circuit.js";
 
 // DensityMatrix is imported lazily to avoid a circular import (density_matrix.js
@@ -63,7 +64,13 @@ export class Statevector {
     return new Statevector(data, numQubits);
   }
 
+  // qiskit's Statevector.from_instruction accepts both a QuantumCircuit and
+  // a single gate/instruction.
   static fromInstruction(instruction) {
+    // QuantumCircuit (has .data of CircuitInstructions): simulate the circuit.
+    if (instruction && instruction.data && instruction.numQubits !== undefined) {
+      return Statevector.fromCircuit(instruction);
+    }
     const nq = instruction.numQubits;
     const sv = Statevector.zero(nq);
     if (typeof instruction.toMatrix === "function") {
@@ -182,9 +189,48 @@ export class Statevector {
     return results;
   }
 
-  expectationValue(operator) {
-    const m = (operator instanceof ComplexMatrix) ? operator : operator._data;
-    const op = m.matvec(this._data);
+  // qiskit accepts Operator, SparsePauliOp, or Pauli here (and an optional
+  // qargs marginal).
+  expectationValue(operator, qargs = null) {
+    let m = null;
+    // SparsePauliOp / Pauli on the FULL register: use the fast symplectic path.
+    if (operator && operator.paulis !== undefined && typeof operator.expectationValue === "function" &&
+        operator.numQubits === this._numQubits) {
+      return operator.expectationValue(this);
+    }
+    // Resolve any operator to a plain matrix.
+    if (operator && operator.paulis !== undefined) {
+      // SparsePauliOp on a subset (or full): build its matrix.
+      m = operator.toMatrix();
+    } else if (operator && typeof operator.label === "string" &&
+        Array.isArray(operator.x) && Array.isArray(operator.z)) {
+      // Pauli (label + symplectic x/z arrays): matrix from the symplectic form.
+      m = SparsePauliOp.fromList([[operator.label, 1]]).toMatrix();
+    } else if (operator instanceof ComplexMatrix) {
+      m = operator;
+    } else if (operator && operator._data instanceof ComplexMatrix) {
+      m = operator._data;
+    } else {
+      throw new TypeError("expectationValue: operator must be an Operator, SparsePauliOp, Pauli, or ComplexMatrix");
+    }
+    if (qargs == null && m.rows === (1 << this._numQubits)) {
+      const op = m.matvec(this._data);
+      return this._data.inner(op);
+    }
+    // Subset / marginal path: embed the operator at the target qubits of the
+    // full register and compute <psi|O_full|psi>.
+    let qubitIndices;
+    if (qargs == null) {
+      qubitIndices = Array.from({ length: this._numQubits }, (_, i) => i);
+    } else {
+      qubitIndices = (Array.isArray(qargs) ? qargs : [qargs]);
+    }
+    const fullOp = _embedGate(
+      { numQubits: Math.log2(m.rows), toMatrix: () => m },
+      this._numQubits,
+      qubitIndices,
+    );
+    const op = fullOp.matvec(this._data);
     return this._data.inner(op);
   }
 

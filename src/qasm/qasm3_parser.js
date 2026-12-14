@@ -142,7 +142,7 @@ function tokenize3(source) {
 export class QASM3Parser {
   constructor(source) {
     this.source = source;
-    this.tokens = tokenize3(source);
+    this.tokens = source ? tokenize3(source) : [];
     this.pos = 0;
     this.circuit = null;
     this.qregs = new Map();
@@ -166,7 +166,14 @@ export class QASM3Parser {
     return null;
   }
 
-  parse() {
+  parse(source = null) {
+    if (source && source !== this.source) {
+      this.source = source;
+      this.tokens = tokenize3(source);
+      this.pos = 0;
+    } else if (!this.tokens.length && this.source) {
+      this.tokens = tokenize3(this.source);
+    }
     const versionTok = this.expect("KEYWORD");
     if (versionTok.value !== "OPENQASM") {
       throw new Error(`Expected OPENQASM, got ${versionTok.value}`);

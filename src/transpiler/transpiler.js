@@ -3,6 +3,11 @@ import { QuantumRegister, ClassicalRegister } from "./../core/bit.js";
 import { Gate, ControlledGate } from "./../core/gate.js";
 import * as standardGates from "./../library/standard_gates.js";
 import * as generalizedGates from "./../library/generalized_gates.js";
+import { circuitToDag, dagToCircuit } from "./../converters/converters.js";
+import {
+  TrivialLayout, DenseLayout, SabreLayout,
+  BasicSwap, LookaheadSwap, StochasticSwap, SabreSwap,
+} from "./passes.js";
 
 // Default basis gate set matching IBM Quantum's defaults.
 export const DEFAULT_BASIS = ["cx", "id", "rz", "sx", "x"];
@@ -40,34 +45,33 @@ export const DECOMP_RULES = {
     ["h", [0], []],
   ],
   "ry": (params) => [
-    // RY(theta) = RZ(-pi/2) H RZ(theta) H RZ(pi/2).
-    ["rz", [0], [Math.PI / 2]],
+    // RY(theta) = RZ(-pi/2) RX(theta) RZ(pi/2) = RZ(-pi/2) H RZ(theta) H RZ(pi/2)
+    // (up to global phase). Circuit order below is first-applied-first.
+    ["rz", [0], [-Math.PI / 2]],
     ["h", [0], []],
     ["rz", [0], [params[0]]],
     ["h", [0], []],
-    ["rz", [0], [-Math.PI / 2]],
+    ["rz", [0], [Math.PI / 2]],
   ],
   "p": (params) => [["rz", [0], [params[0]]]],
   "u1": (params) => [["rz", [0], [params[0]]]],
   "u2": (params) => [
-    // U2(phi, lambda) = RZ(phi) H RZ(lambda) up to global phase.
+    // U2(phi, lambda) = e^{i(phi+lambda)/2} RZ(phi) RY(pi/2) RZ(lambda)
+    // (up to global phase). Circuit order: rz(lambda), ry(pi/2), rz(phi).
     ["rz", [0], [params[1]]],
-    ["h", [0], []],
+    ["ry", [0], [Math.PI / 2]],
     ["rz", [0], [params[0]]],
   ],
   "u3": (params) => [
-    // U3(theta, phi, lambda) = RZ(phi) H RZ(theta) H RZ(lambda) up to global phase.
+    // U3(theta, phi, lambda) = e^{i(phi+lambda)/2} RZ(phi) RY(theta) RZ(lambda)
+    // (up to global phase). Circuit order: rz(lambda), ry(theta), rz(phi).
     ["rz", [0], [params[2]]],
-    ["h", [0], []],
-    ["rz", [0], [params[0]]],
-    ["h", [0], []],
+    ["ry", [0], [params[0]]],
     ["rz", [0], [params[1]]],
   ],
   "u": (params) => [
     ["rz", [0], [params[2]]],
-    ["h", [0], []],
-    ["rz", [0], [params[0]]],
-    ["h", [0], []],
+    ["ry", [0], [params[0]]],
     ["rz", [0], [params[1]]],
   ],
   "cy": () => [
@@ -81,10 +85,13 @@ export const DECOMP_RULES = {
     ["h", [1], []],
   ],
   "ch": () => [
-    // CH = S(target) H(target) CX(control, target) H(target) Sdg(target).
+    // CH = S(target) H(target) T(target) CX(control, target) TDG(target)
+    //      H(target) SDG(target)  (verified up to global phase).
     ["s", [1], []],
     ["h", [1], []],
+    ["t", [1], []],
     ["cx", [0, 1], []],
+    ["tdg", [1], []],
     ["h", [1], []],
     ["sdg", [1], []],
   ],
@@ -125,13 +132,14 @@ export const DECOMP_RULES = {
     ["cx", [2, 1], []],
   ],
   "crx": (params) => [
-    // CRX(theta) = RZ(-pi/2) RY(theta/2) CX RY(-theta/2) CX RZ(pi/2) on target.
-    ["rz", [1], [-Math.PI / 2]],
+    // CRX(theta) = RZ(pi/2) RY(theta/2) CX RY(-theta/2) CX RZ(-pi/2) on target
+    // (verified up to global phase).
+    ["rz", [1], [Math.PI / 2]],
     ["ry", [1], [params[0] / 2]],
     ["cx", [0, 1], []],
     ["ry", [1], [-params[0] / 2]],
     ["cx", [0, 1], []],
-    ["rz", [1], [Math.PI / 2]],
+    ["rz", [1], [-Math.PI / 2]],
   ],
   "cry": (params) => [
     // CRY(theta) = RY(theta/2) CX RY(-theta/2) CX on target.
@@ -170,84 +178,194 @@ export const DECOMP_RULES = {
     ["h", [0], []],
   ],
   "ryy": (params) => [
-    // RYY(theta) = RY(-pi/2) on both, CX, RZ(theta) on target, CX, RY(pi/2) on both.
-    ["ry", [0], [-Math.PI / 2]],
-    ["ry", [1], [-Math.PI / 2]],
+    // RYY(theta) = RX(-pi/2)^2 RZZ(theta) RX(pi/2)^2 up to global phase;
+    // RX(pi/2) = SX (up to phase), RX(-pi/2) = SXDG. Circuit order:
+    // sx on both qubits, cx, rz(theta) on target, cx, sxdg on both.
+    ["sx", [0], []],
+    ["sx", [1], []],
     ["cx", [0, 1], []],
     ["rz", [1], [params[0]]],
     ["cx", [0, 1], []],
-    ["ry", [0], [Math.PI / 2]],
-    ["ry", [1], [Math.PI / 2]],
+    ["sxdg", [0], []],
+    ["sxdg", [1], []],
   ],
 };
 
-export function decomposeGate(gateName, params, basis) {
+// Alternative expansions that only use u-family gates, for bases like
+// ["u", "cx"] or ["u3", "cx"] that lack rz/sx/x. Each entry lists candidate
+// expansions tried in order; the first one that fully resolves in the target
+// basis wins.
+const U_FAMILY_RULES = {
+  "rz": (params) => [
+    [["u", [0], [0, 0, params[0]]]],
+    [["u3", [0], [0, 0, params[0]]]],
+    [["p", [0], [params[0]]]],
+    [["u1", [0], [params[0]]]],
+  ],
+  "x": (params) => [
+    [["u", [0], [Math.PI, 0, Math.PI]]],
+    [["u3", [0], [Math.PI, 0, Math.PI]]],
+  ],
+  "sx": (params) => [
+    [["u", [0], [Math.PI / 2, -Math.PI / 2, Math.PI / 2]]],
+    [["u3", [0], [Math.PI / 2, -Math.PI / 2, Math.PI / 2]]],
+  ],
+  "id": (params) => [
+    [["u", [0], [0, 0, 0]]],
+    [["u3", [0], [0, 0, 0]]],
+  ],
+};
+
+// Resolve a gate name against `basis`, expanding recursively. `seen` guards
+// against rule cycles (e.g. a basis where rz and u would keep expanding into
+// each other forever): a gate name appearing twice on the active expansion
+// path bails out with null, leaving the gate untranslated.
+export function decomposeGate(gateName, params, basis, seen = null) {
   basis = basis || DEFAULT_BASIS;
   if (basis.indexOf(gateName) !== -1) {
     return [[gateName, [0], params]];
   }
-  const rule = DECOMP_RULES[gateName];
-  if (!rule) return null;
-  const expansion = rule(params || []);
-  if (expansion == null) return null;
-  const result = [];
-  for (const [name, qubits, p] of expansion) {
-    if (basis.indexOf(name) !== -1) {
-      result.push([name, qubits, p]);
-    } else {
-      const sub = decomposeGate(name, p, basis);
-      if (!sub) return null;
-      for (const [subName, subQubits, subP] of sub) {
-        const mappedQubits = subQubits.map(qi => qubits[qi]);
-        result.push([subName, mappedQubits, subP]);
-      }
+  seen = seen || new Set();
+  if (seen.has(gateName)) return null;
+  const nextSeen = new Set(seen);
+  nextSeen.add(gateName);
+
+  const candidates = [];
+  if (DECOMP_RULES[gateName]) candidates.push(DECOMP_RULES[gateName]);
+  if (U_FAMILY_RULES[gateName]) {
+    for (const cand of U_FAMILY_RULES[gateName](params || [])) {
+      candidates.push(() => cand);
     }
   }
-  return result;
+
+  for (const rule of candidates) {
+    const expansion = rule(params || []);
+    if (expansion == null) continue;
+    const result = [];
+    let ok = true;
+    for (const [name, qubits, p] of expansion) {
+      if (basis.indexOf(name) !== -1) {
+        result.push([name, qubits, p]);
+      } else {
+        const sub = decomposeGate(name, p, basis, nextSeen);
+        if (!sub) { ok = false; break; }
+        for (const [subName, subQubits, subP] of sub) {
+          const mappedQubits = subQubits.map(qi => qubits[qi]);
+          result.push([subName, mappedQubits, subP]);
+        }
+      }
+    }
+    if (ok && result.length) return result;
+  }
+  return null;
+}
+
+// Normalize user options: accept both camelCase and snake_case (qiskit
+// style) names for every knob.
+export function _normalizeOptions(options = {}) {
+  const pick = (camel, snake, fallback = undefined) => {
+    if (options[camel] !== undefined) return options[camel];
+    if (options[snake] !== undefined) return options[snake];
+    return fallback;
+  };
+  return {
+    basisGates: pick("basisGates", "basis_gates", DEFAULT_BASIS),
+    optimizationLevel: pick("optimizationLevel", "optimization_level", 1),
+    couplingMap: pick("couplingMap", "coupling_map", null),
+    layout: pick("layout", "layout_method", null),
+    routingMethod: pick("routingMethod", "routing_method", "basic"),
+    initialLayout: pick("initialLayout", "initial_layout", null),
+    seed: pick("seed", "seed", null),
+  };
 }
 
 export function transpile(circuits, options = {}) {
-  const basis = options.basisGates || DEFAULT_BASIS;
-  const optimizationLevel = options.optimization_level !== undefined ? options.optimization_level : 1;
+  const opts = _normalizeOptions(options);
   const single = !Array.isArray(circuits) || circuits instanceof QuantumCircuit;
   const list = single ? [circuits] : circuits;
-  const transpiled = list.map(c => _transpileOne(c, basis, optimizationLevel, options));
+  const transpiled = list.map(c => _transpileOne(c, opts));
   return single ? transpiled[0] : transpiled;
 }
 
-function _transpileOne(circuit, basis, optLevel, options) {
+// Hardware-aware stage: with a coupling map, pick an initial layout and
+// route two-qubit gates (inserting SWAPs) so gates land on coupled edges.
+// Layout passes operate on DAGs, so we round-trip circuit -> DAG -> circuit.
+function _runLayoutAndRouting(circuit, opts) {
+  const couplingMap = opts.couplingMap;
+  const size = Math.max(couplingMap.size, circuit.numQubits);
+  // Pad the circuit with idle qubits to the device size (like ApplyLayout).
+  let working = circuit;
+  if (circuit.numQubits < size) {
+    working = circuit.copy();
+    const extra = new QuantumRegister(size - circuit.numQubits, "ancilla");
+    working.addRegister(extra);
+  }
+  let dag = circuitToDag(working);
+
+  // 1) Initial layout.
+  const layoutName = (opts.layout || (size > circuit.numQubits ? "dense" : "trivial")).toLowerCase();
+  let layoutPass;
+  if (layoutName === "sabre") layoutPass = new SabreLayout(couplingMap, opts.seed);
+  else if (layoutName === "dense") layoutPass = new DenseLayout(couplingMap);
+  else layoutPass = new TrivialLayout(couplingMap);
+  layoutPass.run(dag);
+
+  // 2) Routing (insert SWAPs until every 2q gate is on a coupled edge).
+  // Note: the Sabre-based routers return a QuantumCircuit; the swap passes
+  // based on DAG surgery return a DAGCircuit. Normalize to a circuit here.
+  const routing = (opts.routingMethod || "basic").toLowerCase();
+  let routePass;
+  if (routing === "sabre") routePass = new SabreSwap(couplingMap, opts.seed);
+  else if (routing === "lookahead") routePass = new LookaheadSwap(couplingMap);
+  else if (routing === "stochastic") routePass = new StochasticSwap(couplingMap, opts.seed);
+  else routePass = new BasicSwap(couplingMap);
+  const routedResult = routePass.run(dag);
+  if (routedResult && routedResult.data) return routedResult; // already a QuantumCircuit
+  return dagToCircuit(routedResult);
+}
+
+function _transpileOne(circuit, opts) {
+  const basis = opts.basisGates;
+  const optLevel = opts.optimizationLevel;
+
+  // Hardware-aware stage: layout + routing when a coupling map is given.
+  let routed = circuit;
+  if (opts.couplingMap) {
+    routed = _runLayoutAndRouting(circuit, opts);
+  }
+
   const out = new QuantumCircuit();
   const qubitMap = new Map();
   const clbitMap = new Map();
-  if (circuit.qregs.length === 0) {
-    const newReg = new QuantumRegister(circuit.numQubits, "q");
+  if (routed.qregs.length === 0) {
+    const newReg = new QuantumRegister(routed.numQubits, "q");
     out.addRegister(newReg);
-    for (let i = 0; i < circuit.numQubits; i++) qubitMap.set(circuit.qubits[i], newReg._bits[i]);
+    for (let i = 0; i < routed.numQubits; i++) qubitMap.set(routed.qubits[i], newReg._bits[i]);
   } else {
-    for (const r of circuit.qregs) {
+    for (const r of routed.qregs) {
       const newReg = new QuantumRegister(r.size, r.name);
       out.addRegister(newReg);
       for (let i = 0; i < r.size; i++) qubitMap.set(r._bits[i], newReg._bits[i]);
     }
   }
-  if (circuit.cregs.length > 0) {
-    for (const r of circuit.cregs) {
+  if (routed.cregs.length > 0) {
+    for (const r of routed.cregs) {
       const newReg = new ClassicalRegister(r.size, r.name);
       out.addRegister(newReg);
       for (let i = 0; i < r.size; i++) clbitMap.set(r._bits[i], newReg._bits[i]);
     }
-  } else if (circuit.numClbits > 0) {
-    const newReg = new ClassicalRegister(circuit.numClbits, "c");
+  } else if (routed.numClbits > 0) {
+    const newReg = new ClassicalRegister(routed.numClbits, "c");
     out.addRegister(newReg);
-    for (let i = 0; i < circuit.numClbits; i++) clbitMap.set(circuit.clbits[i], newReg._bits[i]);
+    for (let i = 0; i < routed.numClbits; i++) clbitMap.set(routed.clbits[i], newReg._bits[i]);
   }
   out.name = circuit.name + "_transpiled";
-  out.globalPhase = circuit.globalPhase;
+  out.globalPhase = routed.globalPhase;
 
   const remapQubits = (qs) => qs.map(q => qubitMap.get(q) || q);
   const remapClbits = (cs) => cs.map(c => clbitMap.get(c) || c);
 
-  for (const ci of circuit.data) {
+  for (const ci of routed.data) {
     const opName = ci.operation.name;
     const newQubits = remapQubits(ci.qubits);
     const newClbits = remapClbits(ci.clbits);

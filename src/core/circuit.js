@@ -668,20 +668,43 @@ export class QuantumCircuit {
     return instr;
   }
 
-  // Parameter binding
+  // Parameter binding.
+  // values may be:
+  //   - an object keyed by parameter name (existing behavior) or by
+  //     Parameter objects (qiskit assign_parameters convention),
+  //   - a plain array of numbers, assigned to the circuit's parameters in
+  //     sorted-by-name order (qiskit positional convention),
+  //   - a Map with Parameter or string keys.
   bindParameters(values) {
+    let dict = values;
+    if (Array.isArray(values)) {
+      const params = Array.from(this.parameters)
+        .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+      if (values.length !== params.length) {
+        throw new Error(
+          `bindParameters: got ${values.length} values for ${params.length} parameters`
+        );
+      }
+      dict = {};
+      params.forEach((p, i) => { dict[p.name] = values[i]; });
+    }
     const c = this.copy();
     c.data = c.data.map(ci => {
       const newOp = ci.operation.copy();
       if (newOp.params && newOp.params.length) {
         newOp.params = newOp.params.map(p => {
-          if (p && typeof p.bind === "function") return p.bind(values);
+          if (p && typeof p.bind === "function") return p.bind(dict);
           return p;
         });
       }
       return new CircuitInstruction(newOp, ci.qubits.slice(), ci.clbits.slice());
     });
     return c;
+  }
+
+  // qiskit alias for bindParameters
+  assignParameters(values) {
+    return this.bindParameters(values);
   }
 
   get parameters() {

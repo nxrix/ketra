@@ -124,7 +124,8 @@ export function integerComparator(numStateQubits, value = 0, geq = true) {
 // WeightedAdder
 // Computes the weighted sum s = sum_i weights[i] * x_i of `numStateQubits`
 // qubits, storing the result in `numSumQubits` qubits. Uses Draper's QFT
-// adder for each term.
+// adder: transform the sum register to the Fourier basis, apply the
+// weight-controlled phase rotations, transform back.
 export function weightedAdder(numStateQubits, weights = null, numSumQubits = null) {
   const w = weights || Array(numStateQubits).fill(1);
   const maxSum = w.reduce((a, b) => a + b, 0);
@@ -132,32 +133,46 @@ export function weightedAdder(numStateQubits, weights = null, numSumQubits = nul
   const totalQubits = numStateQubits + ns;
   const qc = new QuantumCircuit(totalQubits);
   const sumStart = numStateQubits;
-  // Apply QFT to the sum register.
-  for (let i = 0; i < ns; i++) {
-    qc.h(sumStart + i);
-    for (let j = i + 1; j < ns; j++) {
-      qc.cp(Math.PI / Math.pow(2, j - i), sumStart + i, sumStart + j);
+  const N = 1 << ns;
+
+  // Standard QFT (qiskit convention, with bit-reversal swaps) on the sum
+  // register: process qubits high-to-low, cp controlled by lower qubits.
+  for (let j = ns - 1; j >= 0; j--) {
+    qc.h(sumStart + j);
+    for (let kk = j - 1; kk >= 0; kk--) {
+      qc.cp(Math.PI / Math.pow(2, j - kk), sumStart + kk, sumStart + j);
     }
   }
-  // Add each weighted term via controlled phase rotations.
+  for (let i = 0; i < ns / 2; i++) {
+    qc.swap(sumStart + i, sumStart + ns - 1 - i);
+  }
+
+  // In the Fourier basis, adding m multiplies Fourier-basis amplitude |y>
+  // by e^{2*pi*i*m*y/N}, which factorizes into single-qubit phases
+  // diag(1, e^{2*pi*i*m*2^k/N}) on each Fourier qubit k. Each state qubit i
+  // contributes m += w_i * x_i, so we apply controlled phases:
+  //   cp(2*pi*w_i*2^k/N, x_i, fourier_k)
   for (let i = 0; i < numStateQubits; i++) {
     if (w[i] === 0) continue;
-    // Add w[i] to the sum register, controlled by state qubit i.
     for (let k = 0; k < ns; k++) {
-      // The phase rotation for bit k is 2*pi * w[i] * 2^(-k-1) controlled
-      // by state qubit i.
-      const angle = 2 * Math.PI * w[i] / Math.pow(2, k + 1);
-      if (Math.abs(angle) > 1e-12) {
-        qc.cp(angle, i, sumStart + ns - 1 - k);
+      const angle = (2 * Math.PI * w[i] * Math.pow(2, k)) / N;
+      const reduced = angle % (2 * Math.PI);
+      if (Math.abs(reduced) > 1e-12) {
+        qc.cp(reduced, i, sumStart + k);
       }
     }
   }
-  // Apply inverse QFT to the sum register.
-  for (let i = ns - 1; i >= 0; i--) {
-    for (let j = ns - 1; j > i; j--) {
-      qc.cp(-Math.PI / Math.pow(2, j - i), sumStart + i, sumStart + j);
+
+  // Inverse QFT on the sum register (exact reverse of the forward circuit).
+  const half = Math.floor(ns / 2);
+  for (let i = half - 1; i >= 0; i--) {
+    qc.swap(sumStart + i, sumStart + ns - 1 - i);
+  }
+  for (let j = 0; j < ns; j++) {
+    for (let kk = 0; kk < j; kk++) {
+      qc.cp(-Math.PI / Math.pow(2, j - kk), sumStart + kk, sumStart + j);
     }
-    qc.h(sumStart + i);
+    qc.h(sumStart + j);
   }
   return qc;
 }
@@ -165,80 +180,146 @@ export function weightedAdder(numStateQubits, weights = null, numSumQubits = nul
 // DraperQFTAdder
 // Adds two quantum registers a and b (each `numStateQubits` qubits) using
 // Draper's QFT-based addition. The result is in register b (b = a + b mod 2^n).
+// Construction: transform b to the Fourier basis (standard QFT with bit
+// reversal), apply each a-bit as controlled phase rotations
+// cp(2*pi*2^i*2^k/N, a_i, b_k), then transform back.
 export function draperQFTAdder(numStateQubits) {
-  const totalQubits = 2 * numStateQubits;
+  const n = numStateQubits;
+  const totalQubits = 2 * n;
   const qc = new QuantumCircuit(totalQubits);
   const aStart = 0;
-  const bStart = numStateQubits;
-  // Apply QFT to register b.
-  for (let i = 0; i < numStateQubits; i++) {
-    qc.h(bStart + i);
-    for (let j = i + 1; j < numStateQubits; j++) {
-      qc.cp(Math.PI / Math.pow(2, j - i), bStart + i, bStart + j);
+  const bStart = n;
+  const N = 1 << n;
+
+  // Standard QFT on register b.
+  for (let j = n - 1; j >= 0; j--) {
+    qc.h(bStart + j);
+    for (let kk = j - 1; kk >= 0; kk--) {
+      qc.cp(Math.PI / Math.pow(2, j - kk), bStart + kk, bStart + j);
     }
   }
-  // Add register a to register b via controlled phase rotations.
-  for (let i = 0; i < numStateQubits; i++) {
-    for (let j = 0; j <= i; j++) {
-      const angle = Math.PI / Math.pow(2, i - j);
-      qc.cp(angle, aStart + numStateQubits - 1 - j, bStart + numStateQubits - 1 - i);
+  for (let i = 0; i < n / 2; i++) {
+    qc.swap(bStart + i, bStart + n - 1 - i);
+  }
+
+  // Controlled phase rotations: a-bit i adds 2^i to each Fourier phase.
+  for (let i = 0; i < n; i++) {
+    for (let kk = 0; kk < n; kk++) {
+      const angle = (2 * Math.PI * Math.pow(2, i + kk)) / N;
+      const reduced = angle % (2 * Math.PI);
+      if (Math.abs(reduced) > 1e-12) {
+        qc.cp(reduced, aStart + i, bStart + kk);
+      }
     }
   }
-  // Apply inverse QFT to register b.
-  for (let i = numStateQubits - 1; i >= 0; i--) {
-    for (let j = numStateQubits - 1; j > i; j--) {
-      qc.cp(-Math.PI / Math.pow(2, j - i), bStart + i, bStart + j);
+
+  // Inverse QFT on register b.
+  const half = Math.floor(n / 2);
+  for (let i = half - 1; i >= 0; i--) {
+    qc.swap(bStart + i, bStart + n - 1 - i);
+  }
+  for (let j = 0; j < n; j++) {
+    for (let kk = 0; kk < j; kk++) {
+      qc.cp(-Math.PI / Math.pow(2, j - kk), bStart + kk, bStart + j);
     }
-    qc.h(bStart + i);
+    qc.h(bStart + j);
   }
   return qc;
 }
 
 // CDKMRippleCarryAdder
-// Adds two quantum registers using the Cuccaro-Draper-Kutin-Moulton ripple-
-// carry adder. Uses one ancilla qubit for the carry.
+// Adds two quantum registers a and b using the Cuccaro ripple-carry adder
+// (arXiv:quant-ph/0410184). Layout: qubits 0..n-1 = a register (the A wires
+// hold the carry chain during the computation), qubits n..2n-1 = b register
+// (receives the sum), qubit 2n = carry ancilla (holds c0 = 0, restored).
+// The result is b = a + b mod 2^n; a and the ancilla are restored.
 export function cdkmRippleCarryAdder(numStateQubits) {
-  const totalQubits = 2 * numStateQubits + 1; // a, b, carry
+  const n = numStateQubits;
+  const totalQubits = 2 * n + 1;
   const qc = new QuantumCircuit(totalQubits);
-  const aStart = 0;
-  const bStart = numStateQubits;
-  const carryQubit = 2 * numStateQubits;
-  // The ripple-carry adder: for each bit i, MAJ(a_i, b_i, c) then UMA.
-  // MAJ: c = MAJ(a, b, c) using 3 CNOTs.
-  // UMA: uncompute, using 3 CNOTs.
-  for (let i = 0; i < numStateQubits; i++) {
-    const a = aStart + i;
-    const b = bStart + i;
-    const c = i === 0 ? carryQubit : bStart + i - 1;
-    // MAJ(a, b, c): c ^= a; a ^= b; c ^= a
-    qc.cx(a, c);
-    qc.cx(a, b);
-    qc.ccx(b, c, a);
-    // UMA (uncompute): a ^= b; a ^= c (the full UMA uses 3 CNOTs).
+  const ancilla = 2 * n;
+  // MAJ chain: carry-in for bit 0 is the ancilla, for bit i it is a[i-1]
+  // (the previous MAJ writes the next carry onto the A wire).
+  for (let i = 0; i < n; i++) {
+    const cWire = i === 0 ? ancilla : i - 1;
+    const bWire = n + i;
+    const aWire = i;
+    // MAJ(c, b, a): a <- a ^ (c & b); b ^= a; c ^= a
+    qc.cx(aWire, bWire);
+    qc.cx(aWire, cWire);
+    qc.ccx(cWire, bWire, aWire);
+  }
+  // UMA chain (3-CNOT variant from Cuccaro et al., Figure 2b): uncomputes
+  // the carry chain and writes the sum bits into the B register.
+  for (let i = n - 1; i >= 0; i--) {
+    const cWire = i === 0 ? ancilla : i - 1;
+    const bWire = n + i;
+    const aWire = i;
+    qc.ccx(cWire, bWire, aWire);
+    qc.cx(cWire, bWire);
+    qc.cx(aWire, cWire);
+    qc.cx(aWire, bWire);
   }
   return qc;
 }
 
 // HRSCumulativeMultiplier
 // Multiplies two quantum registers using the Haren-Rattew-Shen-Cummins
-// cumulative multiplier. Result is in a product register.
+// cumulative multiplier: transform the product register (n product bits +
+// the carry qubit, n+1 total) into the Fourier basis, apply doubly-controlled
+// phase rotations for every (a_i, b_j) term, transform back. The product
+// register ends up holding (a * b) mod 2^(n+1); a and b are restored.
 export function hrsCumulativeMultiplier(numStateQubits) {
-  const totalQubits = 3 * numStateQubits + 1; // a, b, product, carry
+  const n = numStateQubits;
+  const totalQubits = 3 * n + 1; // a, b, product (n bits), carry bit
   const qc = new QuantumCircuit(totalQubits);
   const aStart = 0;
-  const bStart = numStateQubits;
-  const prodStart = 2 * numStateQubits;
-  const carryQubit = 3 * numStateQubits;
-  // The cumulative multiplier: for each bit of b, conditionally add a shifted
-  // version of a to the product register.
-  for (let i = 0; i < numStateQubits; i++) {
-    // If b[i] is set, add a << i to the product register.
-    for (let j = 0; j < numStateQubits; j++) {
-      if (i + j >= numStateQubits) break;
-      // Controlled add: ccx(b[i], a[j], prod[i+j]). The full multiplier
-      // Uses CCX-based multiplication.
-      qc.ccx(bStart + i, aStart + j, prodStart + i + j);
+  const bStart = n;
+  const prodStart = 2 * n;
+  // Fourier register: n product bits + the carry qubit = n+1 qubits.
+  const nf = n + 1;
+  const N = 1 << nf;
+  const fourier = [];
+  for (let kk = 0; kk < nf; kk++) fourier.push(prodStart + kk);
+
+  // Standard QFT on the Fourier register.
+  for (let j = nf - 1; j >= 0; j--) {
+    qc.h(fourier[j]);
+    for (let kk = j - 1; kk >= 0; kk--) {
+      qc.cp(Math.PI / Math.pow(2, j - kk), fourier[kk], fourier[j]);
     }
+  }
+  const half = Math.floor(nf / 2);
+  for (let i = 0; i < half; i++) qc.swap(fourier[i], fourier[nf - 1 - i]);
+
+  // Each term a_j * b_i * 2^(i+j) adds controlled phases onto the Fourier
+  // register. The doubly-controlled phase decomposes as
+  //   cp(t/2, b, f); cx(b, a); cp(-t/2, a, f); cx(b, a); cp(t/2, a, f)
+  // which applies t exactly when both controls are |1>.
+  for (let i = 0; i < n; i++) {
+    for (let j = 0; j < n; j++) {
+      const shift = i + j;
+      for (let kk = 0; kk < nf; kk++) {
+        const angle = (2 * Math.PI * Math.pow(2, shift + kk)) / N;
+        const reduced = angle % (2 * Math.PI);
+        if (Math.abs(reduced) < 1e-12) continue;
+        const t = reduced / 2;
+        qc.cp(t, bStart + i, fourier[kk]);
+        qc.cx(bStart + i, aStart + j);
+        qc.cp(-t, aStart + j, fourier[kk]);
+        qc.cx(bStart + i, aStart + j);
+        qc.cp(t, aStart + j, fourier[kk]);
+      }
+    }
+  }
+
+  // Inverse QFT on the Fourier register.
+  for (let i = half - 1; i >= 0; i--) qc.swap(fourier[i], fourier[nf - 1 - i]);
+  for (let j = 0; j < nf; j++) {
+    for (let kk = 0; kk < j; kk++) {
+      qc.cp(-Math.PI / Math.pow(2, j - kk), fourier[kk], fourier[j]);
+    }
+    qc.h(fourier[j]);
   }
   return qc;
 }

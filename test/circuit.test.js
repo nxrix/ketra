@@ -111,7 +111,8 @@ describe("Circuit methods", () => {
 
   test("diagonal gate", () => {
     const qc = new K.QuantumCircuit(1);
-    qc.diagonal([0, Math.PI], 0);
+    // qiskit convention: diagonal entries are complex amplitudes with |d| = 1.
+    qc.diagonal([1, -1], 0);
     const op = K.Operator.fromCircuit(qc);
     expect(matEq(op.data, K.PAULI.Z, 1e-9)).toBe(true);
   });

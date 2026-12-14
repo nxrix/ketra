@@ -1,14 +1,23 @@
 import { OptimizerResult } from "./optimizers.js";
 
+// Shared helper: read an optimizer option under both camelCase and
+// snake_case spellings (see optimizers.js).
+function _opt(options, camel, snake, fallback) {
+  const v = options[camel] !== undefined ? options[camel]
+    : options[snake] !== undefined ? options[snake]
+    : fallback;
+  return v;
+}
+
 // Adam (Adaptive Moment Estimation)
 export class Adam {
   constructor(options = {}) {
-    this.learningRate = options.learningRate || 0.001;
+    this.learningRate = _opt(options, "learningRate", "learning_rate", 0.001);
     this.beta1 = options.beta1 || 0.9;
     this.beta2 = options.beta2 || 0.999;
     this.epsilon = options.epsilon || 1e-8;
-    this.maxIter = options.maxiter || 100;
-    this.tolerance = options.tolerance || 1e-6;
+    this.maxIter = _opt(options, "maxIter", "maxiter", 100);
+    this.tolerance = _opt(options, "tolerance", "tol", 1e-6);
   }
 
   minimize(objectiveFn, x0, gradientFn = null) {
@@ -77,8 +86,8 @@ export class Adam {
 // if provided; otherwise it uses central finite differences.
 export class LBFGSB {
   constructor(options = {}) {
-    this.maxIter = options.maxiter || 100;
-    this.tolerance = options.tolerance || 1e-6;
+    this.maxIter = _opt(options, "maxIter", "maxiter", 100);
+    this.tolerance = _opt(options, "tolerance", "tol", 1e-6);
     this.memorySize = options.memorySize || 10;
     this.bounds = options.bounds || null; // [[lower, upper], ...]
   }
@@ -194,8 +203,8 @@ export class LBFGSB {
 // differences.
 export class SLSQP {
   constructor(options = {}) {
-    this.maxIter = options.maxiter || 100;
-    this.tolerance = options.tolerance || 1e-6;
+    this.maxIter = _opt(options, "maxIter", "maxiter", 100);
+    this.tolerance = _opt(options, "tolerance", "tol", 1e-6);
   }
 
   minimize(objectiveFn, x0, gradientFn = null) {
@@ -288,8 +297,8 @@ export class SLSQP {
 // with this sinusoidal structure (which includes all Pauli-evolution gates).
 export class NFT {
   constructor(options = {}) {
-    this.maxIter = options.maxiter || 100;
-    this.tolerance = options.tolerance || 1e-6;
+    this.maxIter = _opt(options, "maxIter", "maxiter", 100);
+    this.tolerance = _opt(options, "tolerance", "tol", 1e-6);
   }
 
   minimize(objectiveFn, x0) {
@@ -366,8 +375,8 @@ export class NFT {
 // function values falls below `tolerance`.
 export class NelderMead {
   constructor(options = {}) {
-    this.maxIter = options.maxiter || 200;
-    this.tolerance = options.tolerance || 1e-6;
+    this.maxIter = _opt(options, "maxIter", "maxiter", 200);
+    this.tolerance = _opt(options, "tolerance", "tol", 1e-6);
     this.initialStep = options.initialStep || 1.0;
     this.alpha = 1.0;  // reflection
     this.gamma = 2.0;  // expansion

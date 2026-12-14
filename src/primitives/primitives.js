@@ -178,10 +178,17 @@ export class PrimitivePubResult {
     this.data = data;
     this.metadata = metadata;
   }
+
+  // Qiskit-style convenience views. For estimator PUBs, `data` holds an
+  // EstimatorResultV2 (evs/stds); for sampler PUBs, { counts, shots }.
+  get evs() { return this.data && this.data.evs !== undefined ? this.data.evs : undefined; }
+  get stds() { return this.data && this.data.stds !== undefined ? this.data.stds : undefined; }
+  get counts() { return this.data && this.data.counts !== undefined ? this.data.counts : undefined; }
 }
 
-// EstimatorV2: takes a list of "PUBs" (Primitive Unified Bundles), each of
-// the form [circuit, observables, parameter_values]. Returns expectation
+// EstimatorV2: takes a list of "PUBs" (Primitive Unified Bundles). Each PUB
+// may be a tuple [circuit, observables, parameter_values] (qiskit style) or
+// an object { circuit, observables, parameterValues }. Returns expectation
 // values (and standard deviations) for each PUB.
 export class EstimatorV2 extends BaseEstimator {
   constructor(options = {}) {
@@ -196,8 +203,17 @@ export class EstimatorV2 extends BaseEstimator {
     const shots = options.defaultShots || this.defaultShots;
     const results = [];
     for (const pub of pubs) {
-      // pub is [circuit, observables, parameter_values]
-      const [circuit, observables, parameterValues] = pub;
+      // pub is [circuit, observables, parameter_values] or an object form.
+      let circuit, observables, parameterValues;
+      if (Array.isArray(pub)) {
+        [circuit, observables, parameterValues] = pub;
+      } else if (pub && typeof pub === "object") {
+        circuit = pub.circuit;
+        observables = pub.observables;
+        parameterValues = pub.parameterValues !== undefined ? pub.parameterValues : pub.parameter_values;
+      } else {
+        throw new TypeError("EstimatorV2: each PUB must be a [circuit, observables, parameter_values] tuple or an object");
+      }
       let boundCircuit = circuit;
       if (parameterValues) {
         boundCircuit = circuit.bindParameters(parameterValues);
@@ -219,14 +235,15 @@ export class EstimatorV2 extends BaseEstimator {
         // For exact statevector simulation, the standard deviation is 0.
         stds.push(0);
       }
-      results.push(new EstimatorResultV2(evs, stds, { shots: 0 }));
+      results.push(new PrimitivePubResult(new EstimatorResultV2(evs, stds, { shots: 0 }), { shots: 0 }));
     }
     return new PrimitiveResultV2(results);
   }
 }
 
-// SamplerV2: takes a list of PUBs [circuit, parameter_values, shots].
-// Returns measurement bit arrays and quasi-probability distributions.
+// SamplerV2: takes a list of PUBs — [circuit, parameter_values, shots]
+// tuples or { circuit, parameterValues, shots } objects. Returns measurement
+// counts per PUB.
 export class SamplerV2 extends BaseSampler {
   constructor(options = {}) {
     super(options);
@@ -238,13 +255,21 @@ export class SamplerV2 extends BaseSampler {
     const defaultShots = options.defaultShots || this.defaultShots;
     const results = [];
     for (const pub of pubs) {
-      // pub is [circuit, parameter_values, shots]
-      const [circuit, parameterValues, shots] = pub;
+      let circuit, parameterValues, pubShots;
+      if (Array.isArray(pub)) {
+        [circuit, parameterValues, pubShots] = pub;
+      } else if (pub && typeof pub === "object") {
+        circuit = pub.circuit;
+        parameterValues = pub.parameterValues !== undefined ? pub.parameterValues : pub.parameter_values;
+        pubShots = pub.shots;
+      } else {
+        throw new TypeError("SamplerV2: each PUB must be a [circuit, parameter_values, shots] tuple or an object");
+      }
       let boundCircuit = circuit;
       if (parameterValues) {
         boundCircuit = circuit.bindParameters(parameterValues);
       }
-      const numShots = shots || defaultShots;
+      const numShots = pubShots || defaultShots;
       // Run the simulator with measurements.
       const hasMeasure = boundCircuit.data.some(ci => ci.operation.name === "measure");
       let quasi;

@@ -62,6 +62,19 @@ export class DensityMatrix {
     return DensityMatrix.fromStatevector(Statevector.fromLabel(label));
   }
 
+  // qiskit name: from_instruction accepts a QuantumCircuit (delegates to
+  // fromCircuit) or a single gate/instruction with a matrix.
+  static fromInstruction(instruction) {
+    if (instruction && instruction.data) {
+      return DensityMatrix.fromCircuit(instruction);
+    }
+    const nq = instruction.numQubits;
+    const mat = instruction.toMatrix();
+    const dm0 = DensityMatrix.fromStatevector(Statevector.zero(nq));
+    const evolved = mat.mul(dm0._data).mul(mat.dagger());
+    return new DensityMatrix(evolved, nq);
+  }
+
   static zero(numQubits) {
     return new DensityMatrix(ComplexMatrix.zeros(1 << numQubits), numQubits);
   }
